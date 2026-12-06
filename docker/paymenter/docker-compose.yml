@@ -1,0 +1,39 @@
+# Local Paymenter for testing the ZapX extension (based on Paymenter's docker-compose.beta.yml).
+#   cp .env.example .env   # set your own local passwords
+#   docker compose up -d   # http://localhost:8080, then follow the Paymenter installer
+# The ZapX extension is mounted read-only from this repository.
+services:
+  database:
+    image: mariadb:lts
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: paymenter
+      MYSQL_USER: paymenter
+      MYSQL_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?set DB_ROOT_PASSWORD in .env}
+    volumes:
+      - database:/var/lib/mysql
+  cache:
+    image: redis:alpine
+    restart: unless-stopped
+  paymenter:
+    image: ghcr.io/paymenter/paymenter:master
+    restart: unless-stopped
+    depends_on: [database, cache]
+    ports:
+      - "8080:80"
+    environment:
+      APP_ENV: local
+      APP_URL: http://localhost:8080
+      DB_CONNECTION: mariadb
+      DB_HOST: database
+      DB_PORT: "3306"
+      DB_PASSWORD: ${DB_PASSWORD}
+      CACHE_STORE: redis
+      REDIS_HOST: cache
+    volumes:
+      - var:/app/var
+      - ../../paymenter/extensions/Servers/ZapX:/app/extensions/Servers/ZapX:ro
+volumes:
+  database:
+  var:

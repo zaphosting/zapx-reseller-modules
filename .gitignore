@@ -1,0 +1,10 @@
+/vendor/
+/sdk/php/vendor/
+/sdk/php/composer.lock
+.env
+!.env.example
+*.log
+.DS_Store
+.idea/
+.vscode/
+/docker/paymenter/.env

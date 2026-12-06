@@ -1,0 +1,25 @@
+{
+    "name": "zaphosting/zapx-reseller-sdk",
+    "description": "Dependency-free PHP client for the ZapX reseller API (orders, end customers, assignments, webhooks).",
+    "type": "library",
+    "license": "MIT",
+    "keywords": ["zapx", "zap-hosting", "reseller", "whmcs", "paymenter", "billing"],
+    "homepage": "https://github.com/zaphosting/zapx-reseller-modules",
+    "authors": [
+        { "name": "ZAP-Hosting GmbH", "homepage": "https://zap-hosting.com" }
+    ],
+    "require": {
+        "php": ">=8.1",
+        "ext-curl": "*",
+        "ext-json": "*"
+    },
+    "autoload": {
+        "psr-4": { "ZapX\\Reseller\\": "src/" }
+    },
+    "scripts": {
+        "test": "php tests/run.php"
+    },
+    "config": {
+        "sort-packages": true
+    }
+}
