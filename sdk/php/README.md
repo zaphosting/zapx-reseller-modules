@@ -5,7 +5,8 @@ programme: end customers, service assignments, orders, catalog, power, plan chan
 verification. Used by the WHMCS module and the Paymenter extension in this repository.
 
 ```bash
-composer require zaphosting/zapx-reseller-sdk   # or: require 'sdk/php/autoload.php';
+# not on Packagist yet: unpack zapx-reseller-php-sdk-<version>.zip from the GitHub release
+require 'zapx-reseller-sdk/autoload.php';
 ```
 
 ```php
@@ -24,7 +25,12 @@ $result = (new Provisioner($client))->provision([
         'configuration' => ['serverName' => 'Jane SMP'], 'requestImmediateStart' => true,
     ],
 ]);
-// $result['state'] is "resolved" (serviceType/serviceId set) or "pending" (resolve later with $provisioner->resolve()).
+// $result['state']: "resolved" (serviceType/serviceId set), "pending" (resolve later with $provisioner->resolve()) or
+// "payment_required" (order kept, payment open in the ZapX dashboard; $result['message'] says what to do).
+
+// One-time sign-in of the end customer into your white-label panel, on the page of the service:
+$link = $client->createCustomerLoginUrl($result['customerId'], \ZapX\Reseller\ServiceTypes::panelPath($result['serviceType'], $result['serviceId']));
+header('Location: ' . $link['url']);
 ```
 
 Tests (no network): `php tests/run.php`. See the repository README for the lifecycle mapping and limits.

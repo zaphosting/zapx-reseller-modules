@@ -745,7 +745,12 @@ class ZapX extends Server
         $nameKey = in_array($type, ['vserver', 'dedicated'], true) ? 'name' : 'serverName';
         if (!isset($configuration[$nameKey])) {
             $name = trim((string) preg_replace('/[^\p{L}\p{N} ._\-\'"!?#@+()\[\]]/u', '', (string) ($properties['server_name'] ?? '')));
-            $configuration[$nameKey] = mb_substr(strlen($name) >= 2 ? $name : ('Service ' . $service->id), 0, $type === 'teamspeak' ? 64 : 80);
+            if (strlen($name) < 2) {
+                // Default: product name + service id, e.g. "Minecraft 2 GB #42" (what the client sees in the panel).
+                $name = trim((string) preg_replace('/[^\p{L}\p{N} ._\-\'"!?#@+()\[\]]/u', '', (string) ($service->product->name ?? '')));
+                $name = strlen($name) >= 2 ? mb_substr($name, 0, 60) . ' #' . $service->id : 'Service ' . $service->id;
+            }
+            $configuration[$nameKey] = mb_substr($name, 0, $type === 'teamspeak' ? 64 : 80);
         }
         $order['configuration'] = $configuration;
 
