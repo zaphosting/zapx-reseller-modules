@@ -166,7 +166,7 @@ $r = zapxreseller_SuspendAccount($params + ['suspendreason' => 'E2E overdue']);
 $assignment = $client->getAssignment($type, $id);
 step('SuspendAccount', [$r, $assignment['suspended'], $assignment['suspendedReason']], $r === 'success' && $assignment['suspended'] === true);
 $blocked = zapxreseller_ServiceSingleSignOn($params);
-echo '     sign-on while suspended: ' . json_encode($blocked) . "\n";
+echo '     sign-on while suspended: ' . preg_replace('/token=[^&"]+/', 'token=***', (string) json_encode($blocked)) . "\n";
 $r = zapxreseller_UnsuspendAccount($params);
 $assignment = $client->getAssignment($type, $id);
 step('UnsuspendAccount', [$r, $assignment['suspended']], $r === 'success' && $assignment['suspended'] === false);

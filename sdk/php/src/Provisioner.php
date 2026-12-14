@@ -23,8 +23,11 @@ final class Provisioner
     /** The order exists, but its payment waits for a confirmation (3-D Secure) or failed and can be retried in ZapX. */
     public const STATE_PAYMENT_REQUIRED = 'payment_required';
 
-    /** `status` values of `GET /orders/{id}` that mean "not paid yet". */
-    private const UNPAID_ORDER_STATUSES = ['incomplete', 'requires_action', 'requires_payment_method', 'payment_failed', 'unpaid', 'open'];
+    /**
+     * `status` values of `GET /orders/{id}` that mean "payment not confirmed yet" (`processing` = the checkout waits
+     * for the payment, e.g. a 3-D Secure challenge; a paid order moves on to `provisioning` / `active`).
+     */
+    private const UNPAID_ORDER_STATUSES = ['processing', 'awaiting_payment', 'incomplete', 'requires_action', 'requires_payment_method', 'payment_failed', 'unpaid', 'open'];
 
     private Client $client;
 
