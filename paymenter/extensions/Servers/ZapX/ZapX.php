@@ -407,11 +407,13 @@ class ZapX extends Server
             $link = $this->client()->createCustomerLoginUrl($this->endCustomerId($service), $path, $this->locale($service));
         } catch (ApiException $e) {
             Log::warning('ZapX Reseller: panel link for service #' . $service->id . ' failed: ' . $e->describe());
-            throw new Exception(match ($e->getErrorCode()) {
+            $this->notifyClient(match ($e->getErrorCode()) {
                 'reseller_customer_login_disabled' => 'The control panel login is disabled for this account.',
                 'reseller_no_panel_domain' => 'The control panel is not set up yet.',
                 default => 'The control panel is temporarily unavailable.',
-            });
+            }, 'error');
+
+            return route('services.show', $service);
         }
 
         return (string) $link['url'];
@@ -435,10 +437,22 @@ class ZapX extends Server
     private function power(Service $service, string $action): string
     {
         [$type, $id] = $this->requireLinkedService($service);
-        $this->client()->power($type, $id, $action);
+        try {
+            $this->client()->power($type, $id, $action);
+            $this->notifyClient(ucfirst($action) . ' requested. It can take a moment until the status changes.', 'success');
+        } catch (ApiException $e) {
+            // e.g. a Discord bot without bot token, or the server is already in that state.
+            $this->notifyClient($e->getMessage(), 'error');
+        }
 
         // Paymenter redirects to the returned URL.
         return route('services.show', $service);
+    }
+
+    /** Flash message shown on the next page (Paymenter's HasNotifications reads `notification` from the session). */
+    private function notifyClient(string $message, string $type): void
+    {
+        session()->put('notification', ['message' => $message, 'type' => $type]);
     }
 
     // ------------------------------------------------------------------

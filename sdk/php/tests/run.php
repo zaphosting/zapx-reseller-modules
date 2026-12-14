@@ -205,23 +205,26 @@ $suspendBody = json_decode((string) $t->requests[0]['body'], true);
 check($suspendBody === ['suspended' => true, 'reason' => 'unpaid'], 'suspension body');
 check(count($t->requests) === 2, 'suspend stops server, 409 ignored');
 
-// --- plan change: key from plan-change-options -----------------------------------
+// --- plan change: plan slug accepted by the preview -------------------------------
 $t = new FakeTransport();
 $t->on('GET', '#/vservers/vs_1/plan-change-options$#', 200, ['options' => ['packageTargets' => [['key' => 'vps-8gb', 'label' => 'VPS 8 GB']]]])
+  ->on('POST', '#/vservers/vs_1/plan-change-preview$#', 200, ['allowed' => true, 'blockingReasons' => []])
   ->on('POST', '#/vservers/vs_1/plan-changes$#', 200, ['planChange' => ['changeId' => 'pc_1', 'status' => 'applied']]);
 $pc = (new Provisioner(client($t)))->changePlan('vserver', 'vs_1', 'vps-8gb', 'quarterly');
-$pcBody = json_decode((string) $t->requests[1]['body'], true);
+$pcBody = json_decode((string) $t->requests[2]['body'], true);
 check(($pcBody['target']['targetPackageKey'] ?? null) === 'vps-8gb' && ($pcBody['target']['targetBillingIntervalCount'] ?? null) === 90, 'plan change body');
 check($pc['changeId'] === 'pc_1', 'plan change result unwrapped');
 
-// --- plan change: own catalog slug mapped via the plan name -------------------------
+// --- plan change: slug refused, name based key accepted ------------------------------
 $t = new FakeTransport();
-$t->on('GET', '#/vservers/vs_1/plan-change-options$#', 200, ['options' => ['packageTargets' => [['key' => 'vps-16-gb', 'label' => 'VPS 16 GB']]]])
-  ->on('GET', '#/products/vps/plans$#', 200, ['catalog' => ['plans' => [['planSlug' => 'big', 'name' => 'VPS 16 GB']]]])
-  ->on('POST', '#/vservers/vs_1/plan-changes$#', 200, ['planChange' => ['changeId' => 'pc_2']]);
-(new Provisioner(client($t)))->changePlan('vserver', 'vs_1', 'big', null, false, 'vps');
-$pcBody = json_decode((string) $t->requests[2]['body'], true);
-check(($pcBody['target']['targetPackageKey'] ?? null) === 'vps-16-gb' && !isset($pcBody['requestImmediateStart']), 'plan change maps catalog slug to change key');
+$t->on('GET', '#/teamspeak-servers/ts_1/plan-change-options$#', 200, ['options' => ['packageTargets' => [['key' => 'middle', 'label' => 'Middle']]]])
+  ->on('GET', '#/products/teamspeak/plans$#', 200, ['catalog' => ['plans' => [['planSlug' => 'ts-30', 'name' => 'Middle']]]])
+  ->on('POST', '#/plan-change-preview$#', 400, null, [], 'operation_failed')
+  ->on('POST', '#/plan-change-preview$#', 200, ['allowed' => true])
+  ->on('POST', '#/teamspeak-servers/ts_1/plan-changes$#', 200, ['planChange' => ['changeId' => 'pc_2']]);
+(new Provisioner(client($t)))->changePlan('teamspeak', 'ts_1', 'ts-30', null, false, 'teamspeak');
+$pcBody = json_decode((string) end($t->requests)['body'], true);
+check(($pcBody['target']['targetPackageKey'] ?? null) === 'middle' && !isset($pcBody['requestImmediateStart']), 'plan change falls back to the option key');
 
 // --- cancel without rating, login url ----------------------------------------------
 $t = new FakeTransport();

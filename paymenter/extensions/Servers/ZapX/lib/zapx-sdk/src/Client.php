@@ -26,6 +26,9 @@ final class Client
 
     private int $timeout;
 
+    /** Read timeout of `POST /orders` (payment + checkout can take longer than other calls). */
+    private int $orderTimeout;
+
     private int $connectTimeout;
 
     private int $maxRetries;
@@ -46,6 +49,7 @@ final class Client
     /**
      * @param array{
      *   timeout?: int,
+     *   orderTimeout?: int,
      *   connectTimeout?: int,
      *   maxRetries?: int,
      *   maxRetryAfter?: int,
@@ -64,6 +68,7 @@ final class Client
         $this->token = $token;
         $this->baseUrl = rtrim($baseUrl === '' ? self::DEFAULT_BASE_URL : $baseUrl, '/');
         $this->timeout = (int) ($options['timeout'] ?? 30);
+        $this->orderTimeout = max($this->timeout, (int) ($options['orderTimeout'] ?? 120));
         $this->connectTimeout = (int) ($options['connectTimeout'] ?? 10);
         $this->maxRetries = max(0, (int) ($options['maxRetries'] ?? 3));
         $this->maxRetryAfter = max(1, (int) ($options['maxRetryAfter'] ?? 30));
@@ -311,7 +316,15 @@ final class Client
         if ($idempotencyKey !== null && $idempotencyKey !== '') {
             $headers['Idempotency-Key'] = self::sanitizeIdempotencyKey($idempotencyKey);
         }
-        $data = $this->request('POST', '/orders', null, $order, $headers);
+        // The checkout (payment, invoice) regularly takes longer than 30 s. A timeout is safe to retry thanks to the
+        // idempotency key, but a longer wait avoids the second request.
+        $timeout = $this->timeout;
+        $this->timeout = $this->orderTimeout;
+        try {
+            $data = $this->request('POST', '/orders', null, $order, $headers);
+        } finally {
+            $this->timeout = $timeout;
+        }
 
         return $data['order'] ?? $data;
     }

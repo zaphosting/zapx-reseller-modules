@@ -362,9 +362,9 @@ final class Provisioner
     /**
      * Switches the package and optionally the term. Upgrades are charged to the reseller account immediately.
      *
-     * The plan-change key of a package is not always the `planSlug` of the order catalog (a plan with its own slug
-     * keeps a name-based change key), so the key is looked up in `GET /<type>/{id}/plan-change-options`: first by
-     * key, then by the catalog name of `$planSlug` (needs `$productSlug`).
+     * The package key is not the same for every product: some accept the catalog `planSlug` (e.g. `dbot-2gb`), others
+     * the name based key of `GET /<type>/{id}/plan-change-options` (e.g. `middle` for `ts-30`). Every candidate is
+     * checked with `plan-change-preview` (no side effects) and the first accepted one is used.
      *
      * @return array<string, mixed> `planChange` of the answer (`changeId`, `status`, `hostedInvoiceUrl`, ...)
      */
@@ -376,33 +376,62 @@ final class Provisioner
         bool $requestImmediateStart = true,
         ?string $productSlug = null
     ): array {
-        $target = [
-            'pricingMode' => 'package',
-            'targetPackageKey' => $this->resolvePackageKey($serviceType, $serviceId, $planSlug, $productSlug),
-        ];
-        if ($billingCycleSlug !== null && isset(ServiceTypes::BILLING_CYCLE_DAYS[$billingCycleSlug])) {
-            $target['targetBillingIntervalCount'] = ServiceTypes::BILLING_CYCLE_DAYS[$billingCycleSlug];
-        }
-        $body = ['target' => $target];
-        if ($requestImmediateStart) {
-            $body['requestImmediateStart'] = true;
-        }
-        $data = $this->client->createPlanChange($serviceType, $serviceId, $body);
+        $interval = $billingCycleSlug !== null && isset(ServiceTypes::BILLING_CYCLE_DAYS[$billingCycleSlug])
+            ? ServiceTypes::BILLING_CYCLE_DAYS[$billingCycleSlug]
+            : null;
+        $lastError = null;
+        foreach ($this->packageKeyCandidates($serviceType, $serviceId, $planSlug, $productSlug) as $key) {
+            $target = ['pricingMode' => 'package', 'targetPackageKey' => $key];
+            if ($interval !== null) {
+                $target['targetBillingIntervalCount'] = $interval;
+            }
+            try {
+                $preview = $this->client->previewPlanChange($serviceType, $serviceId, ['target' => $target]);
+            } catch (ApiException $e) {
+                if ($e->getStatus() === 400 || $e->getStatus() === 422) {
+                    $lastError = $e;
+                    continue;
+                }
+                throw $e;
+            }
+            $preview = $preview['preview'] ?? $preview;
+            if (isset($preview['allowed']) && $preview['allowed'] === false) {
+                $reasons = [];
+                foreach ((array) ($preview['blockingReasons'] ?? []) as $reason) {
+                    $reasons[] = is_array($reason) ? trim(($reason['code'] ?? '') . ' ' . ($reason['message'] ?? '')) : (string) $reason;
+                }
+                throw new ProvisioningException('ZapX refuses the plan change to "' . $planSlug . '": ' . ($reasons !== [] ? implode('; ', $reasons) : 'not allowed'));
+            }
+            $body = ['target' => $target];
+            if ($requestImmediateStart) {
+                $body['requestImmediateStart'] = true;
+            }
+            $data = $this->client->createPlanChange($serviceType, $serviceId, $body);
 
-        return $data['planChange'] ?? $data;
+            return $data['planChange'] ?? $data;
+        }
+
+        throw new ProvisioningException(
+            'Plan "' . $planSlug . '" is not a plan change target of ' . $serviceType . ' ' . $serviceId
+            . ($lastError !== null ? ' (' . $lastError->describe() . ')' : ''),
+            false,
+            null,
+            $lastError
+        );
     }
 
-    /** Plan-change package key of a catalog plan for this service. */
-    public function resolvePackageKey(string $serviceType, string $serviceId, string $planSlug, ?string $productSlug = null): string
+    /**
+     * Package keys to try for a catalog plan: the plan slug itself, then the key of the plan-change option whose
+     * label is the catalog name of the plan (needs `$productSlug`).
+     *
+     * @return string[]
+     */
+    public function packageKeyCandidates(string $serviceType, string $serviceId, string $planSlug, ?string $productSlug = null): array
     {
+        $candidates = [$planSlug];
         $options = $this->client->getPlanChangeOptions($serviceType, $serviceId);
         $options = $options['options'] ?? $options;
         $targets = is_array($options['packageTargets'] ?? null) ? $options['packageTargets'] : [];
-        foreach ($targets as $target) {
-            if (($target['key'] ?? null) === $planSlug) {
-                return $planSlug;
-            }
-        }
         if ($productSlug !== null && $productSlug !== '') {
             foreach ($this->client->listPlans($productSlug) as $plan) {
                 if (($plan['planSlug'] ?? null) !== $planSlug) {
@@ -410,21 +439,13 @@ final class Provisioner
                 }
                 foreach ($targets as $target) {
                     if (isset($target['key'], $target['label']) && (string) $target['label'] === (string) ($plan['name'] ?? '')) {
-                        return (string) $target['key'];
+                        $candidates[] = (string) $target['key'];
                     }
                 }
             }
         }
-        $available = [];
-        foreach ($targets as $target) {
-            if (isset($target['key'])) {
-                $available[] = (string) $target['key'];
-            }
-        }
-        throw new ProvisioningException(
-            'Plan "' . $planSlug . '" is not a plan change target of ' . $serviceType . ' ' . $serviceId
-            . ($available !== [] ? ' (available: ' . implode(', ', $available) . ')' : ' (no package targets available)')
-        );
+
+        return array_values(array_unique($candidates));
     }
 
     /** Power action that treats "already in that state" conflicts as success. */
