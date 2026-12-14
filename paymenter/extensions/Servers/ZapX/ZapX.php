@@ -33,7 +33,7 @@ use ZapX\Reseller\WebhookVerifier;
 #[ExtensionMeta(
     name: 'ZapX Reseller',
     description: 'Resell ZapX gameservers, vServers, TeamSpeak servers and Discord bots under your brand.',
-    version: '0.1.0',
+    version: '1.0.0',
     author: 'ZAP-Hosting GmbH',
     url: 'https://github.com/zaphosting/zapx-reseller-modules',
 )]
@@ -223,10 +223,11 @@ class ZapX extends Server
                 'default' => true,
             ],
             [
-                'name' => 'panel_url',
-                'type' => 'text',
-                'label' => 'Panel link (optional)',
-                'description' => 'Button "Manage server" for the client, placeholders {type} and {id}. Leave empty until the ZapX white-label panel is live.',
+                'name' => 'panel_button',
+                'type' => 'checkbox',
+                'label' => 'Control panel button',
+                'description' => 'Show "Open control panel": one-time sign-in of the client into your white-label panel (needs an active panel domain in ZapX, Settings > Reseller).',
+                'default' => true,
             ],
         ]);
     }
@@ -261,7 +262,10 @@ class ZapX extends Server
             return $this->notificationData($service);
         }
         if ($this->property($service, self::PROP_ORDER_ID) !== '') {
-            $this->ensureLinkedService($service);
+            // Never order twice: link the existing order; an unpaid one keeps the service pending with the reason.
+            if ($this->ensureLinkedService($service, true) === null && $this->lastPaymentMessage !== null) {
+                throw new Exception($this->lastPaymentMessage);
+            }
 
             return $this->notificationData($service);
         }
@@ -293,6 +297,10 @@ class ZapX extends Server
         if ($result['state'] === Provisioner::STATE_RESOLVED) {
             $this->setProperty($service, self::PROP_SERVICE, $result['serviceType'] . ':' . $result['serviceId'], 'ZapX service');
         }
+        if ($result['state'] === Provisioner::STATE_PAYMENT_REQUIRED) {
+            // Order kept (its pending assignment holds the service id); the sweep links it once it is paid.
+            throw new Exception((string) $result['message']);
+        }
 
         // Pending = paid and provisioning; the webhook or the scheduled sweep links the service later.
         return $this->notificationData($service);
@@ -321,10 +329,7 @@ class ZapX extends Server
     public function terminateServer(Service $service, $settings, $properties)
     {
         [$type, $id] = $this->requireLinkedService($service);
-        $result = $this->provisioner()->terminate($type, $id, $this->externalServiceId($service), [
-            'rating' => 3,
-            'feedback' => 'Terminated via Paymenter (service #' . $service->id . ')',
-        ]);
+        $result = $this->provisioner()->terminate($type, $id, $this->externalServiceId($service));
         $this->setProperty($service, self::PROP_SERVICE, '', 'ZapX service');
         $this->setProperty($service, self::PROP_ORDER_ID, '', 'ZapX order');
         $this->setProperty($service, self::PROP_GENERATION, (string) ($this->generation($service) + 1), 'ZapX order generation');
@@ -345,7 +350,8 @@ class ZapX extends Server
             $id,
             (string) $order['planSlug'],
             $order['billingCycleSlug'],
-            $this->flag($settings, 'request_immediate_start', true)
+            $this->flag($settings, 'request_immediate_start', true),
+            (string) $order['productSlug']
         );
 
         return true;
@@ -381,17 +387,34 @@ class ZapX extends Server
             $actions[] = ['type' => 'button', 'label' => 'Restart', 'function' => 'powerRestart'];
         }
 
-        $panelUrl = trim((string) ($settings['panel_url'] ?? ''));
-        if ($panelUrl !== '') {
-            $actions[] = [
-                'type' => 'button',
-                'label' => 'Manage server',
-                'url' => str_replace(['{type}', '{id}'], [rawurlencode($type), rawurlencode($id)], $panelUrl),
-                'target' => '_blank',
-            ];
+        if ($this->flag($settings, 'panel_button', true) && ServiceTypes::panelPath($type, $id) !== null) {
+            // The link is created on click (valid 5 minutes, single use).
+            $actions[] = ['type' => 'button', 'label' => 'Open control panel', 'function' => 'openPanel'];
         }
 
         return $actions;
+    }
+
+    /** One-time sign-in link of the service owner into the white-label panel, opening this service. */
+    public function openPanel(Service $service, $settings = [], $properties = []): string
+    {
+        [$type, $id] = $this->requireLinkedService($service);
+        $path = ServiceTypes::panelPath($type, $id);
+        if ($path === null) {
+            throw new Exception('This service type has no page in the control panel.');
+        }
+        try {
+            $link = $this->client()->createCustomerLoginUrl($this->endCustomerId($service), $path, $this->locale($service));
+        } catch (ApiException $e) {
+            Log::warning('ZapX Reseller: panel link for service #' . $service->id . ' failed: ' . $e->describe());
+            throw new Exception(match ($e->getErrorCode()) {
+                'reseller_customer_login_disabled' => 'The control panel login is disabled for this account.',
+                'reseller_no_panel_domain' => 'The control panel is not set up yet.',
+                default => 'The control panel is temporarily unavailable.',
+            });
+        }
+
+        return (string) $link['url'];
     }
 
     public function powerStart(Service $service, $settings = [], $properties = []): string
@@ -453,7 +476,7 @@ class ZapX extends Server
 
         try {
             if ($type === 'service.ready') {
-                // TODO(contract): `data.reseller.externalServiceId` / `data.orderId` arrive with reseller phase 2.
+                // data: { orderId, reseller: { customerId, externalServiceId, status } }; ZapX assigned the service already.
                 $service = null;
                 $externalServiceId = (string) ($data['reseller']['externalServiceId'] ?? '');
                 $prefix = $extension->prefix();
@@ -537,6 +560,37 @@ class ZapX extends Server
         return new Provisioner($this->client());
     }
 
+    /** Reason of the last ensureLinkedService() call that found an unpaid order (null otherwise). */
+    private ?string $lastPaymentMessage = null;
+
+    /** ZapX end customer of the service (stored on create; looked up by the user id for older services). */
+    private function endCustomerId(Service $service): string
+    {
+        $stored = $this->property($service, self::PROP_CUSTOMER_ID);
+        if ($stored !== '') {
+            return $stored;
+        }
+        $user = $service->user;
+        $customer = $this->client()->ensureCustomer(
+            $this->prefix() . $user->id,
+            trim((string) $user->name) !== '' ? (string) $user->name : ('User ' . $user->id),
+            $user->email
+        );
+        $this->setProperty($service, self::PROP_CUSTOMER_ID, (string) $customer['id'], 'ZapX end customer');
+
+        return (string) $customer['id'];
+    }
+
+    private function locale(Service $service): ?string
+    {
+        $locale = str_replace('_', '-', (string) (($service->user->language ?? null) ?: app()->getLocale()));
+        if (preg_match('/^([a-z]{2})(?:-([A-Za-z]{2}))?$/', strtolower($locale), $m)) {
+            return isset($m[2]) ? $m[1] . '-' . strtoupper($m[2]) : $m[1];
+        }
+
+        return null;
+    }
+
     private function prefix(): string
     {
         return trim((string) ($this->config('id_prefix') ?? ''));
@@ -575,8 +629,9 @@ class ZapX extends Server
     }
 
     /** @return array{0: string, 1: string}|null */
-    public function ensureLinkedService(Service $service): ?array
+    public function ensureLinkedService(Service $service, bool $checkPayment = false): ?array
     {
+        $this->lastPaymentMessage = null;
         $linked = $this->linkedService($service);
         if ($linked !== null) {
             return $linked;
@@ -586,7 +641,12 @@ class ZapX extends Server
             return null;
         }
         $customerId = $this->property($service, self::PROP_CUSTOMER_ID);
-        $resolution = $this->provisioner()->resolve($orderId, $customerId !== '' ? $customerId : null, $this->externalServiceId($service));
+        $resolution = $this->provisioner()->resolve($orderId, $customerId !== '' ? $customerId : null, $this->externalServiceId($service), $checkPayment);
+        if ($resolution['state'] === Provisioner::STATE_PAYMENT_REQUIRED) {
+            $this->lastPaymentMessage = (string) $resolution['failureReason'];
+
+            return null;
+        }
         if ($resolution['state'] === Provisioner::STATE_RESOLVED) {
             $this->setProperty($service, self::PROP_SERVICE, $resolution['serviceType'] . ':' . $resolution['serviceId'], 'ZapX service');
 

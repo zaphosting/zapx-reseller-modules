@@ -33,8 +33,9 @@ function zapxreseller_MetaData()
         'RequiresServer' => true,
         'DefaultNonSSLPort' => '80',
         'DefaultSSLPort' => '443',
-        'ServiceSingleSignOnLabel' => false,
-        'AdminSingleSignOnLabel' => false,
+        // Single sign-on into the white-label panel (one-time link, POST /reseller/customers/{id}/login-url).
+        'ServiceSingleSignOnLabel' => 'Open Control Panel',
+        'AdminSingleSignOnLabel' => 'Open Panel as Client',
     ];
 }
 
@@ -252,8 +253,12 @@ function zapxreseller_CreateAccount(array $params)
         }
 
         if (Support::getProperty($params, Support::FIELD_ORDER_ID) !== '') {
-            // An order is already on its way: never order twice, just try to link it.
-            Support::ensureLinkedService($params);
+            // An order is already on its way: never order twice, just try to link it. An unpaid order (3-D Secure,
+            // failed payment) keeps the service pending with the reason.
+            $linked = Support::ensureLinkedService($params, true);
+            if ($linked === null && ($reason = Support::lastPaymentMessage()) !== null) {
+                return $reason;
+            }
 
             return 'success';
         }
@@ -281,6 +286,11 @@ function zapxreseller_CreateAccount(array $params)
             $values[Support::FIELD_SERVICE] = $result['serviceType'] . ':' . $result['serviceId'];
         }
         Support::setProperties($params, $values);
+
+        if ($result['state'] === Provisioner::STATE_PAYMENT_REQUIRED) {
+            // Order kept (its pending assignment holds the service id); the cron hook links it once paid.
+            return (string) $result['message'];
+        }
 
         // Pending = paid and provisioning; the cron hook / webhook links the service when it is ready.
         return 'success';
@@ -329,10 +339,7 @@ function zapxreseller_UnsuspendAccount(array $params)
 function zapxreseller_TerminateAccount(array $params)
 {
     return zapxreseller_withService($params, static function (string $type, string $id) use ($params): string {
-        $result = Support::provisioner($params)->terminate($type, $id, Support::externalServiceId($params), [
-            'rating' => 3,
-            'feedback' => 'Terminated via WHMCS (service #' . $params['serviceid'] . ')',
-        ]);
+        $result = Support::provisioner($params)->terminate($type, $id, Support::externalServiceId($params));
         Support::setProperties($params, [
             Support::FIELD_SERVICE => '',
             Support::FIELD_ORDER_ID => '',
@@ -358,7 +365,8 @@ function zapxreseller_ChangePackage(array $params)
             $id,
             (string) $order['planSlug'],
             $configuredCycle === 'match' ? $order['billingCycleSlug'] : $configuredCycle,
-            Support::optionEnabled($params, Support::OPT_IMMEDIATE_START, true)
+            Support::optionEnabled($params, Support::OPT_IMMEDIATE_START, true),
+            (string) $order['productSlug']
         );
         logModuleCall(Support::MODULE, __FUNCTION__, $type . ':' . $id, json_encode($planChange), '', Support::secretsToMask($params));
 
@@ -388,6 +396,57 @@ function zapxreseller_withService(array $params, callable $callback)
         logModuleCall(Support::MODULE, 'withService', $params['serviceid'], $e->getMessage(), $e->getTraceAsString(), Support::secretsToMask($params));
 
         return $e->getMessage();
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Single sign-on into the white-label panel
+// ----------------------------------------------------------------------------
+
+/**
+ * Client area "Open Control Panel": one-time sign-in link of the end customer into your white-label panel
+ * (`<slug>.lanepanel.com` or your own panel domain), opening this service's page. Valid 5 minutes, single use.
+ */
+function zapxreseller_ServiceSingleSignOn(array $params)
+{
+    return zapxreseller_singleSignOn($params);
+}
+
+/** Admin "Open Panel as Client": same link, so you see the panel exactly as your client does. */
+function zapxreseller_AdminSingleSignOn(array $params)
+{
+    return zapxreseller_singleSignOn($params);
+}
+
+function zapxreseller_singleSignOn(array $params)
+{
+    try {
+        $linked = Support::ensureLinkedService($params);
+        if ($linked === null) {
+            return ['success' => false, 'errorMsg' => 'The server is still being set up. Please try again in a few minutes.'];
+        }
+        [$type, $id] = $linked;
+        $path = ServiceTypes::panelPath($type, $id);
+        if ($path === null) {
+            return ['success' => false, 'errorMsg' => 'This service type has no page in the control panel.'];
+        }
+        $link = Support::client($params)->createCustomerLoginUrl(Support::endCustomerId($params), $path, Support::locale($params));
+
+        return ['success' => true, 'redirectTo' => (string) $link['url']];
+    } catch (ApiException $e) {
+        logModuleCall(Support::MODULE, 'SingleSignOn', $params['serviceid'], $e->describe(), '', Support::secretsToMask($params));
+        $message = 'The control panel is temporarily unavailable.';
+        if ($e->getErrorCode() === 'reseller_customer_login_disabled') {
+            $message = 'The control panel login is disabled for this account.';
+        } elseif ($e->getErrorCode() === 'reseller_no_panel_domain') {
+            $message = 'The control panel is not set up yet (no active panel domain in ZapX, Settings > Reseller).';
+        }
+
+        return ['success' => false, 'errorMsg' => $message];
+    } catch (\Throwable $e) {
+        logModuleCall(Support::MODULE, 'SingleSignOn', $params['serviceid'], $e->getMessage(), '', Support::secretsToMask($params));
+
+        return ['success' => false, 'errorMsg' => 'The control panel is temporarily unavailable.'];
     }
 }
 
@@ -456,7 +515,11 @@ function zapxreseller_resolveOrder(array $params)
             return 'No ZapX order stored for this service.';
         }
 
-        return Support::ensureLinkedService($params) !== null ? 'success' : 'The ZapX order is still provisioning.';
+        if (Support::ensureLinkedService($params, true) !== null) {
+            return 'success';
+        }
+
+        return Support::lastPaymentMessage() ?? 'The ZapX order is still provisioning.';
     } catch (ApiException $e) {
         return $e->describe();
     } catch (\Throwable $e) {
@@ -477,6 +540,7 @@ function zapxreseller_ClientArea(array $params)
         'zapxStatus' => '',
         'zapxAddress' => '',
         'zapxPower' => false,
+        'zapxPanel' => false,
         'zapxError' => '',
     ];
     try {
@@ -492,6 +556,7 @@ function zapxreseller_ClientArea(array $params)
             $vars['zapxStatus'] = (string) ($service['status'] ?? ($service['state'] ?? ''));
             $vars['zapxAddress'] = (string) ($service['address'] ?? ($service['primaryAddress'] ?? ($service['ip'] ?? '')));
             $vars['zapxPower'] = ServiceTypes::supportsPower($type) && ($params['status'] ?? '') === 'Active';
+            $vars['zapxPanel'] = ServiceTypes::panelPath($type, $id) !== null && ($params['status'] ?? '') === 'Active';
         }
     } catch (\Throwable $e) {
         $vars['zapxError'] = 'Service details are temporarily unavailable.';
@@ -514,6 +579,9 @@ function zapxreseller_AdminServicesTabFields(array $params)
         $linked = Support::ensureLinkedService($params);
         if ($linked === null) {
             $fields['ZapX Service'] = $orderId !== '' ? 'provisioning (pending)' : 'not linked';
+            if ($orderId !== '' && Support::ensureLinkedService($params, true) === null && ($reason = Support::lastPaymentMessage()) !== null) {
+                $fields['ZapX Service'] = '<strong>payment open</strong>: ' . Support::escape($reason);
+            }
 
             return $fields;
         }

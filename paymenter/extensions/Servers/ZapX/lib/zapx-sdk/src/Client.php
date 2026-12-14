@@ -16,7 +16,7 @@ namespace ZapX\Reseller;
  */
 final class Client
 {
-    public const VERSION = '0.1.0';
+    public const VERSION = '1.0.0';
 
     public const DEFAULT_BASE_URL = 'https://zap-hosting.com/api/v1';
 
@@ -147,6 +147,30 @@ final class Client
     public function updateCustomer(string $customerId, array $input): array
     {
         return $this->request('PATCH', '/reseller/customers/' . rawurlencode($customerId), null, $input);
+    }
+
+    /**
+     * `POST /reseller/customers/{id}/login-url`: one-time sign-in link into your white-label panel for this end
+     * customer (`{ url, expiresAt }`, valid 5 minutes, single use). Needs `reseller.manage` and an active panel
+     * domain (`409 reseller_no_panel_domain`); a customer with `loginEnabled: false` gets
+     * `409 reseller_customer_login_disabled`.
+     *
+     * @param string|null $redirectPath panel path to open after the sign-in, e.g. {@see ServiceTypes::panelPath()};
+     *                                  default is the server list
+     * @param string|null $locale       `en`, `de`, `pt-BR` ...; default is the locale of the end customer
+     * @return array{url: string, expiresAt: string}
+     */
+    public function createCustomerLoginUrl(string $customerId, ?string $redirectPath = null, ?string $locale = null): array
+    {
+        $body = [];
+        if ($redirectPath !== null && $redirectPath !== '') {
+            $body['redirectPath'] = $redirectPath;
+        }
+        if ($locale !== null && preg_match('/^[a-z]{2}(-[A-Z]{2})?$/', $locale)) {
+            $body['locale'] = $locale;
+        }
+
+        return $this->request('POST', '/reseller/customers/' . rawurlencode($customerId) . '/login-url', null, $body);
     }
 
     /** Refused with `409 reseller_customer_has_services` while services are still assigned. */
@@ -302,16 +326,15 @@ final class Client
 
     /**
      * `GET /reseller/orders/{orderId}`: `{ orderId, status: pending|resolved|failed, service: {type,id}|null,
-     * customerId, externalServiceId, failureReason }`.
+     * customerId, externalServiceId, failureReason }` (needs `reseller.view`).
      *
+     * `failureReason` is a reseller error code (e.g. `reseller_external_service_id_taken`), `order_<status>`
+     * (failed, canceled, expired, refunded), `order_not_found`, `service_not_ready_within_24h` or `internal_error`.
      * Answers `404 reseller_order_not_found` for orders placed without a `reseller` block.
-     * TODO(contract): reseller phase 2 endpoint; verify against the released OpenAPI spec.
      */
     public function getResellerOrder(string $orderId): array
     {
-        $data = $this->request('GET', '/reseller/orders/' . rawurlencode($orderId));
-
-        return $data['order'] ?? $data;
+        return $this->request('GET', '/reseller/orders/' . rawurlencode($orderId));
     }
 
     /** Idempotency keys: 1-200 characters of letters, digits, `_`, `.`, `:` or `-`. */
@@ -462,11 +485,15 @@ final class Client
 
     /**
      * `POST /<collection>/{id}/billing/cancel`: cancels to the end of the current term (the service keeps
-     * running until then, nothing is refunded). `rating` 1-5 is required by the API.
+     * running until then, nothing is refunded). `rating` (1-5) and `feedback` are optional.
+     * The end date is `billing.cancellation.effectiveAt` of the answer.
      */
-    public function cancelAtTermEnd(string $serviceType, string $serviceId, int $rating = 3, ?string $feedback = null): array
+    public function cancelAtTermEnd(string $serviceType, string $serviceId, ?int $rating = null, ?string $feedback = null): array
     {
-        $body = ['confirm' => true, 'rating' => max(1, min(5, $rating))];
+        $body = ['confirm' => true];
+        if ($rating !== null) {
+            $body['rating'] = max(1, min(5, $rating));
+        }
         if ($feedback !== null && $feedback !== '') {
             $body['feedback'] = substr($feedback, 0, 2000);
         }
