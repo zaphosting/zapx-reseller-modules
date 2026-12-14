@@ -248,7 +248,14 @@ final class Provisioner
         $reason = isset($order['failureReason']) && $order['failureReason'] !== null ? (string) $order['failureReason'] : null;
 
         if ($status === self::STATE_FAILED) {
-            return ['state' => self::STATE_FAILED, 'serviceType' => null, 'serviceId' => null, 'failureReason' => self::describeFailure($reason)];
+            $failure = self::describeFailure($reason);
+            if ($service !== null && isset($service['type'], $service['id'])) {
+                // The service exists (and is billed) but could not be linked: name it, so it is not forgotten.
+                $failure .= '; ZapX service ' . $service['type'] . ' ' . $service['id'] . ' exists and is not linked to this '
+                    . 'billing service, assign or cancel it in the ZapX dashboard';
+            }
+
+            return ['state' => self::STATE_FAILED, 'serviceType' => null, 'serviceId' => null, 'failureReason' => $failure];
         }
         if ($service !== null && isset($service['type'], $service['id'])) {
             return [
@@ -380,7 +387,9 @@ final class Provisioner
             ? ServiceTypes::BILLING_CYCLE_DAYS[$billingCycleSlug]
             : null;
         $lastError = null;
-        foreach ($this->packageKeyCandidates($serviceType, $serviceId, $planSlug, $productSlug) as $key) {
+        $candidates = [$planSlug];
+        for ($i = 0; $i < count($candidates); $i++) {
+            $key = $candidates[$i];
             $target = ['pricingMode' => 'package', 'targetPackageKey' => $key];
             if ($interval !== null) {
                 $target['targetBillingIntervalCount'] = $interval;
@@ -388,11 +397,19 @@ final class Provisioner
             try {
                 $preview = $this->client->previewPlanChange($serviceType, $serviceId, ['target' => $target]);
             } catch (ApiException $e) {
-                if ($e->getStatus() === 400 || $e->getStatus() === 422) {
-                    $lastError = $e;
-                    continue;
+                if ($e->getStatus() !== 400 && $e->getStatus() !== 422) {
+                    throw $e;
                 }
-                throw $e;
+                $lastError = $e;
+                if ($i === 0) {
+                    // The plan slug was refused: add the name based keys of the plan-change options.
+                    try {
+                        $candidates = $this->packageKeyCandidates($serviceType, $serviceId, $planSlug, $productSlug);
+                    } catch (ApiException $optionsError) {
+                        // Keep the original refusal as the reason.
+                    }
+                }
+                continue;
             }
             $preview = $preview['preview'] ?? $preview;
             if (isset($preview['allowed']) && $preview['allowed'] === false) {

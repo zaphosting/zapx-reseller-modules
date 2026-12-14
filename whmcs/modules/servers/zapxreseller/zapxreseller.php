@@ -420,6 +420,9 @@ function zapxreseller_AdminSingleSignOn(array $params)
 
 function zapxreseller_singleSignOn(array $params)
 {
+    if (($params['status'] ?? 'Active') !== 'Active') {
+        return ['success' => false, 'errorMsg' => 'The control panel is only available for active services.'];
+    }
     try {
         $linked = Support::ensureLinkedService($params);
         if ($linked === null) {

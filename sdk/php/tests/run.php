@@ -188,6 +188,10 @@ $t = new FakeTransport();
 $t->on('GET', '#/reseller/orders/ord_5$#', 200, ['orderId' => 'ord_5', 'status' => 'failed', 'service' => null, 'failureReason' => 'order_expired']);
 $res = (new Provisioner(client($t)))->resolve('ord_5', 'cust_1', '1006');
 check($res['state'] === 'failed' && strpos((string) $res['failureReason'], 'order_expired') !== false, 'resolve failed with readable reason');
+$t = new FakeTransport();
+$t->on('GET', '#/reseller/orders/ord_6$#', 200, ['orderId' => 'ord_6', 'status' => 'failed', 'service' => ['type' => 'gameserver', 'id' => 'gs_7'], 'failureReason' => 'reseller_external_service_id_taken']);
+$res = (new Provisioner(client($t)))->resolve('ord_6', 'cust_1', '1007');
+check($res['state'] === 'failed' && strpos((string) $res['failureReason'], 'gameserver gs_7') !== false, 'failed order names the unlinked service');
 
 // --- resolve: resolved -> assignment confirmed ---------------------------------------
 $t = new FakeTransport();
@@ -207,19 +211,19 @@ check(count($t->requests) === 2, 'suspend stops server, 409 ignored');
 
 // --- plan change: plan slug accepted by the preview -------------------------------
 $t = new FakeTransport();
-$t->on('GET', '#/vservers/vs_1/plan-change-options$#', 200, ['options' => ['packageTargets' => [['key' => 'vps-8gb', 'label' => 'VPS 8 GB']]]])
-  ->on('POST', '#/vservers/vs_1/plan-change-preview$#', 200, ['allowed' => true, 'blockingReasons' => []])
+$t->on('POST', '#/vservers/vs_1/plan-change-preview$#', 200, ['allowed' => true, 'blockingReasons' => []])
   ->on('POST', '#/vservers/vs_1/plan-changes$#', 200, ['planChange' => ['changeId' => 'pc_1', 'status' => 'applied']]);
 $pc = (new Provisioner(client($t)))->changePlan('vserver', 'vs_1', 'vps-8gb', 'quarterly');
-$pcBody = json_decode((string) $t->requests[2]['body'], true);
+$pcBody = json_decode((string) $t->requests[1]['body'], true);
+check(count($t->requests) === 2, 'accepted plan slug needs no options lookup');
 check(($pcBody['target']['targetPackageKey'] ?? null) === 'vps-8gb' && ($pcBody['target']['targetBillingIntervalCount'] ?? null) === 90, 'plan change body');
 check($pc['changeId'] === 'pc_1', 'plan change result unwrapped');
 
 // --- plan change: slug refused, name based key accepted ------------------------------
 $t = new FakeTransport();
-$t->on('GET', '#/teamspeak-servers/ts_1/plan-change-options$#', 200, ['options' => ['packageTargets' => [['key' => 'middle', 'label' => 'Middle']]]])
+$t->on('POST', '#/plan-change-preview$#', 400, null, [], 'operation_failed')
+  ->on('GET', '#/teamspeak-servers/ts_1/plan-change-options$#', 200, ['options' => ['packageTargets' => [['key' => 'middle', 'label' => 'Middle']]]])
   ->on('GET', '#/products/teamspeak/plans$#', 200, ['catalog' => ['plans' => [['planSlug' => 'ts-30', 'name' => 'Middle']]]])
-  ->on('POST', '#/plan-change-preview$#', 400, null, [], 'operation_failed')
   ->on('POST', '#/plan-change-preview$#', 200, ['allowed' => true])
   ->on('POST', '#/teamspeak-servers/ts_1/plan-changes$#', 200, ['planChange' => ['changeId' => 'pc_2']]);
 (new Provisioner(client($t)))->changePlan('teamspeak', 'ts_1', 'ts-30', null, false, 'teamspeak');

@@ -87,8 +87,13 @@ final class Support
         }
         $action = $entry['method'] . ' ' . $entry['path'];
         $request = (string) ($entry['requestBody'] ?? '');
+        $body = (string) ($entry['responseBody'] ?? '');
+        if (substr((string) $entry['path'], -10) === '/login-url') {
+            // A one-time panel login link is a credential for 5 minutes: never write it to the module log.
+            $body = (string) preg_replace('/token=[^&"\\\\]+/', 'token=***', $body);
+        }
         $response = 'HTTP ' . $entry['status'] . ' (' . $entry['durationMs'] . ' ms, attempt ' . $entry['attempt'] . ')'
-            . ($entry['error'] ? ' ' . $entry['error'] : '') . "\n" . (string) ($entry['responseBody'] ?? '');
+            . ($entry['error'] ? ' ' . $entry['error'] : '') . "\n" . $body;
         logModuleCall(self::MODULE, $action, $request, $response, '', [$token]);
     }
 

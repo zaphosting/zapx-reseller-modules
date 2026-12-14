@@ -398,6 +398,11 @@ class ZapX extends Server
     /** One-time sign-in link of the service owner into the white-label panel, opening this service. */
     public function openPanel(Service $service, $settings = [], $properties = []): string
     {
+        if ($service->status !== Service::STATUS_ACTIVE) {
+            $this->notifyClient('The control panel is only available for active services.', 'error');
+
+            return route('services.show', $service);
+        }
         [$type, $id] = $this->requireLinkedService($service);
         $path = ServiceTypes::panelPath($type, $id);
         if ($path === null) {
