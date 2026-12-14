@@ -17,7 +17,7 @@ services:
     image: redis:alpine
     restart: unless-stopped
   paymenter:
-    image: ghcr.io/paymenter/paymenter:master
+    image: ghcr.io/paymenter/paymenter:v1.6.1
     restart: unless-stopped
     depends_on: [database, cache]
     ports:
