@@ -5,7 +5,7 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [1.0.0] - 2026-12-14
+## [1.0.0] - 2026-12-15
 
 First stable release, tested end to end against ZapX production (WHMCS module functions and Paymenter v1.6.1).
 
@@ -16,6 +16,9 @@ First stable release, tested end to end against ZapX production (WHMCS module fu
   the service.
 - Readable failure reasons of `GET /reseller/orders/{id}` (`order_expired`, `service_not_ready_within_24h`, ...).
 - `reseller.balance_low` and `reseller.tier_changed` are logged with balance, threshold and tier percentages.
+- Server card on the service page: Paymenter shows a "Server" view (name, status badge, address with copy button,
+  game/slots, operating system, resources, location), WHMCS shows the same summary in the client area. Built from
+  the new SDK class `ServiceSummary`, which also hides provider host names (white label).
 - `scripts/package.sh` (release ZIPs + checksums), `tests/live/whmcs_lifecycle.php` (live lifecycle test),
   marketplace listing drafts.
 
@@ -26,6 +29,8 @@ First stable release, tested end to end against ZapX production (WHMCS module fu
   linked once the order is paid in ZapX.
 - Plan changes find the accepted package key with `plan-change-preview` (plan slug, or the plan-change option with
   the plan's name); some products accept only one of them.
+- The service address is read from the documented fields (`primaryEndpoint`, `primaryIp`, TeamSpeak domain); before,
+  the client area showed no address.
 - Cancellation sends only `confirm: true` (no fixed rating and feedback text anymore).
 - `POST /orders` waits up to 120 s (option `orderTimeout`); a timeout is still retried safely with the same key.
 - Paymenter: power and panel errors are shown as a notification instead of failing silently; the default server name

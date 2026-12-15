@@ -64,6 +64,7 @@ which you can enter in full.
    - **Password**: your ZapX API token
    - **Access Hash**: the webhook secret (`zapx_whsec_...`), see [Webhooks](#webhooks)
    - **Username** (optional): ID prefix such as `whmcs1:` if several billing systems share one ZapX account.
+     Use a new prefix after reinstalling the billing system, because its service IDs start again at 1.
      Never change it once services exist.
    - Click **Test Connection**: it checks the token and that reseller mode is active.
 3. Create a product (type *Other*), tab *Module Settings*, module **ZapX Reseller**, then pick
@@ -95,8 +96,8 @@ Module calls are logged in *Utilities > Logs > Module Log* (the API token and we
 ## Installation: Paymenter
 
 1. Copy `paymenter/extensions/Servers/ZapX` to `<paymenter>/extensions/Servers/ZapX` (SDK bundled in `lib/zapx-sdk`).
-2. Admin: *Servers > New*, extension **ZapX Reseller**: API base URL, API token, webhook secret, optional ID prefix.
-   Saving runs the connection test.
+2. Admin: *Servers > New*, extension **ZapX Reseller**: API base URL, API token, webhook secret, optional ID prefix
+   (use a new one after reinstalling Paymenter). Saving runs the connection test.
 3. Products: assign the ZapX server and pick product type, ZapX product, plan, billing cycle, region and game.
    Configurable options override per service via their environment variable: `plan`, `region`, `game`,
    `server_name`, `configuration.<key>`.
@@ -104,7 +105,8 @@ Module calls are logged in *Utilities > Logs > Module Log* (the API token and we
    sweep (every 5 minutes) next to the webhook.
 5. *Control panel button* (on by default) adds **Open control panel** to the client's service page: a one-time
    sign-in into your white-label panel on the page of that server. Power actions and the panel button report errors
-   as a notification on the service page.
+   as a notification on the service page. Below the actions, the service page shows a server card (status, address
+   with copy button, game, slots, location), loaded live from ZapX.
 
 ## Lifecycle mapping
 
@@ -116,7 +118,7 @@ Module calls are logged in *Utilities > Logs > Module Log* (the API token and we
 | Unsuspend | `PUT .../suspension` `{suspended: false}` + `POST /<type>/{id}/start` |
 | Terminate | `POST /<type>/{id}/billing/cancel` `{confirm: true}` (cancel **at the end of the ZapX term**, nothing is deleted or refunded immediately) + `stop` + suspension flag + `externalServiceId` renamed to `<id>:terminated:<time>`; the billing service is unlinked and gets a new idempotency generation |
 | Change package (upgrade/downgrade) | `GET /<type>/{id}/plan-change-options` + `POST /<type>/{id}/plan-change-preview` (finds the accepted package key: the plan slug, or the option key with the plan's name) -> `POST /<type>/{id}/plan-changes` `{target: {pricingMode: "package", targetPackageKey, targetBillingIntervalCount}, requestImmediateStart}`; upgrades are charged to the reseller immediately |
-| Client area | `GET /<type>/{id}` (name, status, address) + power buttons `POST /<type>/{id}/start|stop|restart` |
+| Client area | `GET /<type>/{id}` (server card: name, status, address, details) + power buttons `POST /<type>/{id}/start|stop|restart` |
 | Open control panel (single sign-on) | `POST /reseller/customers/{customerId}/login-url` `{redirectPath: "/gameservers/{id}", locale}` -> redirect to the one-time link |
 | Admin area (WHMCS) | order id, service, status, assignment, current term / cancellation (`GET /<type>/{id}/billing`) |
 | Test connection | `GET /reseller` (active, status) |

@@ -260,5 +260,13 @@ try {
 }
 check(Provisioner::billingCycleSlug('Semi-Annually') === 'semi-annual' && Provisioner::billingCycleSlug('Biennially') === null, 'billing cycle mapping');
 
+// --- service summary (white-label address filter) -------------------------------------
+$sum = ZapX\Reseller\ServiceSummary::fromDetail('gameserver', ['name' => 'MC', 'status' => 'running', 'game' => 'minecraft', 'slots' => 20, 'regionDisplayName' => 'Frankfurt', 'primaryEndpoint' => ['address' => '1.2.3.4', 'port' => 25565]]);
+check($sum['address'] === '1.2.3.4:25565' && $sum['tone'] === 'ok' && $sum['details']['Game'] === 'Minecraft' && $sum['details']['Location'] === 'Frankfurt', 'summary gameserver');
+$sum = ZapX\Reseller\ServiceSummary::fromDetail('discord_bot', ['name' => 'Bot', 'status' => 'stopped', 'primaryEndpoint' => ['address' => 'chill-indigo-1.zap.cloud', 'port' => 1], 'ramMb' => 1024, 'diskMb' => 10240]);
+check($sum['address'] === null && $sum['tone'] === 'off' && $sum['details']['Resources'] === '1 GB RAM, 10 GB storage', 'summary hides provider host names');
+$sum = ZapX\Reseller\ServiceSummary::fromDetail('teamspeak', ['name' => 'TS', 'status' => 'installing', 'port' => 9987, 'defaultDomain' => 'x.zap.cloud', 'customDomain' => 'ts.acme.example']);
+check($sum['address'] === 'ts.acme.example:9987' && $sum['tone'] === 'busy', 'summary teamspeak custom domain');
+
 echo "\n$count checks, $failures failed\n";
 exit($failures > 0 ? 1 : 0);

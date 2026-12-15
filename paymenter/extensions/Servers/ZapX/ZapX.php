@@ -17,6 +17,7 @@ use ZapX\Reseller\ApiException;
 use ZapX\Reseller\Client;
 use ZapX\Reseller\Provisioner;
 use ZapX\Reseller\ProvisioningException;
+use ZapX\Reseller\ServiceSummary;
 use ZapX\Reseller\ServiceTypes;
 use ZapX\Reseller\WebhookSignatureException;
 use ZapX\Reseller\WebhookVerifier;
@@ -359,7 +360,6 @@ class ZapX extends Server
 
     public function getActions(Service $service, $settings = [], $properties = []): array
     {
-        $actions = [];
         try {
             $linked = $this->ensureLinkedService($service);
         } catch (\Throwable $e) {
@@ -370,29 +370,80 @@ class ZapX extends Server
         }
         [$type, $id] = $linked;
 
-        try {
-            $details = $this->client()->getService($type, $id);
-            $actions[] = ['type' => 'text', 'label' => 'Status', 'text' => (string) ($details['status'] ?? 'unknown')];
-            $address = (string) ($details['address'] ?? ($details['primaryAddress'] ?? ($details['ip'] ?? '')));
-            if ($address !== '') {
-                $actions[] = ['type' => 'text', 'label' => 'Address', 'text' => $address];
-            }
-        } catch (\Throwable $e) {
-            $actions[] = ['type' => 'text', 'label' => 'Status', 'text' => 'temporarily unavailable'];
+        // The server card (tab) shows status, address and details; the buttons stay in Paymenter's action area.
+        $actions = [['type' => 'view', 'name' => 'server', 'label' => 'Server', 'function' => 'serverView']];
+        if ($this->flag($settings, 'panel_button', true) && ServiceTypes::panelPath($type, $id) !== null) {
+            // The link is created on click (valid 5 minutes, single use).
+            $actions[] = ['type' => 'button', 'label' => 'Open control panel', 'function' => 'openPanel'];
         }
-
         if (ServiceTypes::supportsPower($type)) {
             $actions[] = ['type' => 'button', 'label' => 'Start', 'function' => 'powerStart'];
             $actions[] = ['type' => 'button', 'label' => 'Stop', 'function' => 'powerStop'];
             $actions[] = ['type' => 'button', 'label' => 'Restart', 'function' => 'powerRestart'];
         }
 
-        if ($this->flag($settings, 'panel_button', true) && ServiceTypes::panelPath($type, $id) !== null) {
-            // The link is created on click (valid 5 minutes, single use).
-            $actions[] = ['type' => 'button', 'label' => 'Open control panel', 'function' => 'openPanel'];
+        return $actions;
+    }
+
+    /** Server card of the service page: name, status badge, address with copy button, details. */
+    public function serverView(Service $service, $settings = [], $properties = [], $view = null): string
+    {
+        $linked = $this->requireLinkedService($service);
+        try {
+            $summary = ServiceSummary::fromDetail($linked[0], $this->client()->getService($linked[0], $linked[1]));
+        } catch (\Throwable $e) {
+            return self::cardShell('<p style="margin:0;opacity:.75">Server details are temporarily unavailable. Please try again in a moment.</p>');
         }
 
-        return $actions;
+        return self::renderCard($summary);
+    }
+
+    /** @param array{name: string, statusLabel: string, tone: string, address: ?string, details: array<string, string>} $summary */
+    public static function renderCard(array $summary): string
+    {
+        $e = static fn (string $v): string => htmlspecialchars($v, ENT_QUOTES, 'UTF-8');
+        $colors = [
+            ServiceSummary::TONE_OK => '#16a34a',
+            ServiceSummary::TONE_OFF => '#6b7280',
+            ServiceSummary::TONE_BUSY => '#d97706',
+            ServiceSummary::TONE_ERROR => '#dc2626',
+        ];
+        $color = $colors[$summary['tone']] ?? $colors[ServiceSummary::TONE_BUSY];
+        $badge = '<span style="display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;font-size:13px;'
+            . 'font-weight:600;color:' . $color . ';background:' . $color . '1f;border:1px solid ' . $color . '55">'
+            . '<span style="width:8px;height:8px;border-radius:50%;background:' . $color . '"></span>' . $e($summary['statusLabel']) . '</span>';
+
+        $html = '<div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px">'
+            . '<div style="font-size:20px;font-weight:700;line-height:1.3">' . $e($summary['name'] !== '' ? $summary['name'] : 'Server') . '</div>'
+            . $badge . '</div>';
+
+        if ($summary['address'] !== null) {
+            $html .= '<div style="margin-bottom:16px">'
+                . '<div style="font-size:12px;text-transform:uppercase;letter-spacing:.06em;opacity:.6;margin-bottom:6px">Address</div>'
+                . '<div style="display:inline-flex;align-items:center;gap:8px;padding:8px 12px;border-radius:8px;border:1px solid rgba(127,127,127,.35);'
+                . 'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:15px">'
+                . '<span>' . $e($summary['address']) . '</span>'
+                . '<button type="button" title="Copy" style="cursor:pointer;border:0;background:transparent;color:inherit;opacity:.7;padding:0 2px;font-size:13px" '
+                . 'onclick="navigator.clipboard&&navigator.clipboard.writeText(' . $e(json_encode($summary['address'])) . ');this.textContent=\'Copied\';'
+                . 'setTimeout(()=>this.textContent=\'Copy\',1500)">Copy</button></div></div>';
+        }
+
+        if ($summary['details'] !== []) {
+            $html .= '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px">';
+            foreach ($summary['details'] as $label => $value) {
+                $html .= '<div style="padding:10px 12px;border-radius:8px;border:1px solid rgba(127,127,127,.25)">'
+                    . '<div style="font-size:12px;text-transform:uppercase;letter-spacing:.06em;opacity:.6;margin-bottom:4px">' . $e((string) $label) . '</div>'
+                    . '<div style="font-weight:600">' . $e((string) $value) . '</div></div>';
+            }
+            $html .= '</div>';
+        }
+
+        return self::cardShell($html);
+    }
+
+    private static function cardShell(string $inner): string
+    {
+        return '<div style="padding:20px">' . $inner . '</div>';
     }
 
     /** One-time sign-in link of the service owner into the white-label panel, opening this service. */

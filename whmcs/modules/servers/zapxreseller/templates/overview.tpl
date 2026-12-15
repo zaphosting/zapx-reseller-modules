@@ -9,9 +9,13 @@
     {else}
         <div class="row">
             <div class="col-sm-6">
-                <strong>Name:</strong> {$zapxName|escape}<br>
-                <strong>Status:</strong> {$zapxStatus|escape}<br>
-                {if $zapxAddress}<strong>Address:</strong> {$zapxAddress|escape}<br>{/if}
+                <h4 style="margin-top:0;">{$zapxName|escape}
+                    <span class="label {if $zapxTone eq 'ok'}label-success{elseif $zapxTone eq 'error'}label-danger{elseif $zapxTone eq 'busy'}label-warning{else}label-default{/if}" style="margin-left:6px;">{$zapxStatus|escape}</span>
+                </h4>
+                {if $zapxAddress}<p><strong>Address:</strong> <code>{$zapxAddress|escape}</code></p>{/if}
+                {foreach from=$zapxDetails key=label item=value}
+                <strong>{$label|escape}:</strong> {$value|escape}<br>
+                {/foreach}
             </div>
             {if $zapxPower or $zapxPanel}
             <div class="col-sm-6 text-right">

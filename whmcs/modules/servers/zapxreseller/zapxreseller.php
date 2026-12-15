@@ -20,6 +20,7 @@ require_once __DIR__ . '/lib/Support.php';
 use ZapX\Reseller\ApiException;
 use ZapX\Reseller\Provisioner;
 use ZapX\Reseller\ProvisioningException;
+use ZapX\Reseller\ServiceSummary;
 use ZapX\Reseller\ServiceTypes;
 use ZapXResellerWhmcs\Support;
 
@@ -542,6 +543,8 @@ function zapxreseller_ClientArea(array $params)
         'zapxName' => '',
         'zapxStatus' => '',
         'zapxAddress' => '',
+        'zapxTone' => '',
+        'zapxDetails' => [],
         'zapxPower' => false,
         'zapxPanel' => false,
         'zapxError' => '',
@@ -552,12 +555,14 @@ function zapxreseller_ClientArea(array $params)
             $vars['zapxState'] = Support::getProperty($params, Support::FIELD_ORDER_ID) !== '' ? 'pending' : 'unlinked';
         } else {
             [$type, $id] = $linked;
-            $service = Support::client($params)->getService($type, $id);
+            $summary = ServiceSummary::fromDetail($type, Support::client($params)->getService($type, $id));
             $vars['zapxState'] = 'linked';
             $vars['zapxType'] = $type;
-            $vars['zapxName'] = (string) ($service['name'] ?? '');
-            $vars['zapxStatus'] = (string) ($service['status'] ?? ($service['state'] ?? ''));
-            $vars['zapxAddress'] = (string) ($service['address'] ?? ($service['primaryAddress'] ?? ($service['ip'] ?? '')));
+            $vars['zapxName'] = $summary['name'];
+            $vars['zapxStatus'] = $summary['statusLabel'];
+            $vars['zapxTone'] = $summary['tone'];
+            $vars['zapxAddress'] = (string) $summary['address'];
+            $vars['zapxDetails'] = $summary['details'];
             $vars['zapxPower'] = ServiceTypes::supportsPower($type) && ($params['status'] ?? '') === 'Active';
             $vars['zapxPanel'] = ServiceTypes::panelPath($type, $id) !== null && ($params['status'] ?? '') === 'Active';
         }
