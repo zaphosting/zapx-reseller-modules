@@ -43,6 +43,9 @@ final class Support
 
     private static ?string $currentToken = null;
 
+    /** Reason of the last {@see ensureLinkedService()} call that found an unpaid order (null otherwise). */
+    private static ?string $lastPaymentMessage = null;
+
     public static function bootSdk(): void
     {
         require_once __DIR__ . '/zapx-sdk/autoload.php';
@@ -84,8 +87,13 @@ final class Support
         }
         $action = $entry['method'] . ' ' . $entry['path'];
         $request = (string) ($entry['requestBody'] ?? '');
+        $body = (string) ($entry['responseBody'] ?? '');
+        if (substr((string) $entry['path'], -10) === '/login-url') {
+            // A one-time panel login link is a credential for 5 minutes: never write it to the module log.
+            $body = (string) preg_replace('/token=[^&"\\\\]+/', 'token=***', $body);
+        }
         $response = 'HTTP ' . $entry['status'] . ' (' . $entry['durationMs'] . ' ms, attempt ' . $entry['attempt'] . ')'
-            . ($entry['error'] ? ' ' . $entry['error'] : '') . "\n" . (string) ($entry['responseBody'] ?? '');
+            . ($entry['error'] ? ' ' . $entry['error'] : '') . "\n" . $body;
         logModuleCall(self::MODULE, $action, $request, $response, '', [$token]);
     }
 
@@ -189,13 +197,38 @@ final class Support
         return 'whmcs:' . self::idPrefix($params) . $params['serviceid'] . ':' . self::generation($params);
     }
 
+    /** ZapX end customer id of the service (stored on Create; looked up by the client id for older services). */
+    public static function endCustomerId(array $params): string
+    {
+        $stored = self::getProperty($params, self::FIELD_CUSTOMER_ID);
+        if ($stored !== '') {
+            return $stored;
+        }
+        $customer = self::client($params)->ensureCustomer(
+            self::externalCustomerId($params),
+            self::customerName($params),
+            $params['clientsdetails']['email'] ?? null,
+            self::locale($params)
+        );
+        self::setProperties($params, [self::FIELD_CUSTOMER_ID => (string) $customer['id']]);
+
+        return (string) $customer['id'];
+    }
+
+    public static function lastPaymentMessage(): ?string
+    {
+        return self::$lastPaymentMessage;
+    }
+
     /**
-     * Linked service, resolving a pending order first. Returns null while the order is still provisioning.
+     * Linked service, resolving a pending order first. Returns null while the order is still provisioning
+     * (with `$checkPayment`, {@see lastPaymentMessage()} then says whether its payment is still open).
      *
      * @return array{0: string, 1: string}|null
      */
-    public static function ensureLinkedService(array $params): ?array
+    public static function ensureLinkedService(array $params, bool $checkPayment = false): ?array
     {
+        self::$lastPaymentMessage = null;
         $linked = self::linkedService($params);
         if ($linked !== null) {
             return $linked;
@@ -205,7 +238,12 @@ final class Support
             return null;
         }
         $customerId = self::getProperty($params, self::FIELD_CUSTOMER_ID);
-        $resolution = self::provisioner($params)->resolve($orderId, $customerId !== '' ? $customerId : null, self::externalServiceId($params));
+        $resolution = self::provisioner($params)->resolve($orderId, $customerId !== '' ? $customerId : null, self::externalServiceId($params), $checkPayment);
+        if ($resolution['state'] === Provisioner::STATE_PAYMENT_REQUIRED) {
+            self::$lastPaymentMessage = (string) $resolution['failureReason'];
+
+            return null;
+        }
         if ($resolution['state'] === Provisioner::STATE_RESOLVED) {
             self::setProperties($params, [self::FIELD_SERVICE => $resolution['serviceType'] . ':' . $resolution['serviceId']]);
 

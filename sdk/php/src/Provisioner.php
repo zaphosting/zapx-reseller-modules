@@ -20,6 +20,14 @@ final class Provisioner
     public const STATE_RESOLVED = 'resolved';
     public const STATE_PENDING = 'pending';
     public const STATE_FAILED = 'failed';
+    /** The order exists, but its payment waits for a confirmation (3-D Secure) or failed and can be retried in ZapX. */
+    public const STATE_PAYMENT_REQUIRED = 'payment_required';
+
+    /**
+     * `status` values of `GET /orders/{id}` that mean "payment not confirmed yet" (`processing` = the checkout waits
+     * for the payment, e.g. a 3-D Secure challenge; a paid order moves on to `provisioning` / `active`).
+     */
+    private const UNPAID_ORDER_STATUSES = ['processing', 'awaiting_payment', 'incomplete', 'requires_action', 'requires_payment_method', 'payment_failed', 'unpaid', 'open'];
 
     private Client $client;
 
@@ -60,7 +68,11 @@ final class Provisioner
      *   order: array<string, mixed>,
      *   waitSeconds?: int
      * } $request
-     * @return array{state: string, orderId: ?string, customerId: string, serviceType: ?string, serviceId: ?string, adopted: bool}
+     * @return array{state: string, orderId: ?string, customerId: string, serviceType: ?string, serviceId: ?string, adopted: bool, message: ?string}
+     *
+     * `state` is `resolved` (service exists and is assigned), `pending` (paid, still provisioning: resolve later via
+     * {@see resolve()}) or `payment_required` (order placed, payment needs a confirmation in the ZapX dashboard:
+     * keep the order id, never order again with a new key, resolve later; `message` says what to do).
      *
      * @throws ProvisioningException|ApiException
      */
@@ -94,11 +106,13 @@ final class Provisioner
                 'serviceType' => (string) $existing['serviceType'],
                 'serviceId' => (string) $existing['serviceId'],
                 'adopted' => true,
+                'message' => null,
             ];
         }
 
-        // 3. Order with the reseller block. ZapX stores a pending assignment and links the service to the end
-        //    customer as soon as it exists (TODO(contract): `reseller` body member, reseller phase 2).
+        // 3. Order with the reseller block. ZapX checks reseller status, end customer and externalServiceId before
+        //    anything is charged, stores a pending assignment and links the service to the end customer before it
+        //    sends `service.ready`.
         $order = $request['order'];
         $order['reseller'] = [
             'customerId' => $customerId,
@@ -121,22 +135,19 @@ final class Provisioner
         if ($orderId === '') {
             throw new ProvisioningException('ZapX accepted the order but returned no order id');
         }
-        if ($status === 'requires_action') {
-            throw new ProvisioningException(
-                'The payment of ZapX order ' . $orderId . ' needs an additional confirmation (3-D Secure). Use a payment '
-                . 'method without challenges or account balance for API orders, confirm or cancel the order in the ZapX '
-                . 'dashboard, then retry.',
-                true,
-                $orderId
-            );
-        }
-        if ($status === 'incomplete') {
-            throw new ProvisioningException(
-                'The payment of ZapX order ' . $orderId . ' failed (status incomplete). Check the payment method of the '
-                . 'reseller account, then retry.',
-                true,
-                $orderId
-            );
+        if ($status === 'requires_action' || $status === 'incomplete') {
+            // The pending assignment of this order already holds the externalServiceId: a new order would be refused
+            // with `reseller_external_service_id_taken`. Keep this order; it resolves once it is paid in ZapX, or
+            // fails (expired / 24 h) and frees the id for a new order.
+            return [
+                'state' => self::STATE_PAYMENT_REQUIRED,
+                'orderId' => $orderId,
+                'customerId' => $customerId,
+                'serviceType' => null,
+                'serviceId' => null,
+                'adopted' => false,
+                'message' => self::paymentMessage($orderId, $status),
+            ];
         }
 
         // 4. Short wait for the service; long provisioning continues asynchronously.
@@ -151,6 +162,7 @@ final class Provisioner
                     'serviceType' => $resolution['serviceType'],
                     'serviceId' => $resolution['serviceId'],
                     'adopted' => false,
+                    'message' => null,
                 ];
             }
             if ($resolution['state'] === self::STATE_FAILED) {
@@ -173,17 +185,34 @@ final class Provisioner
             'serviceType' => null,
             'serviceId' => null,
             'adopted' => false,
+            'message' => null,
         ];
     }
 
     /**
      * Checks whether the service of an order exists yet and makes sure it is assigned.
      *
+     * `state`: `resolved`, `pending`, `failed` (order is final, place a new one with a new idempotency key) or, with
+     * `$checkPayment`, `payment_required` (still pending and not paid; `failureReason` says what to do).
+     *
      * @return array{state: string, serviceType: ?string, serviceId: ?string, failureReason: ?string}
      */
-    public function resolve(string $orderId, ?string $customerId, string $externalServiceId): array
+    public function resolve(string $orderId, ?string $customerId, string $externalServiceId, bool $checkPayment = false): array
     {
         $result = $this->readOrderState($orderId);
+
+        if ($result['state'] === self::STATE_PENDING && $checkPayment) {
+            try {
+                $order = $this->client->getOrder($orderId);
+                $status = strtolower((string) ($order['status'] ?? ''));
+                if (in_array($status, self::UNPAID_ORDER_STATUSES, true)) {
+                    $result['state'] = self::STATE_PAYMENT_REQUIRED;
+                    $result['failureReason'] = self::paymentMessage($orderId, $status);
+                }
+            } catch (ApiException $e) {
+                // Payment state is informational; the order stays pending.
+            }
+        }
 
         if ($result['state'] === self::STATE_RESOLVED && $result['serviceType'] !== null && $result['serviceId'] !== null) {
             // Idempotent: also covers ZapX versions/edge cases where the pending assignment was not applied.
@@ -206,52 +235,69 @@ final class Provisioner
     }
 
     /**
+     * `GET /reseller/orders/{orderId}`. `service` may be set while `status` is `failed` (e.g. the service exists but
+     * its externalServiceId is taken); a module then keeps the order failed and shows the reason.
+     *
      * @return array{state: string, serviceType: ?string, serviceId: ?string, failureReason: ?string}
      */
     private function readOrderState(string $orderId): array
     {
-        try {
-            $order = $this->client->getResellerOrder($orderId);
-            $status = (string) ($order['status'] ?? self::STATE_PENDING);
-            $service = is_array($order['service'] ?? null) ? $order['service'] : null;
+        $order = $this->client->getResellerOrder($orderId);
+        $status = (string) ($order['status'] ?? self::STATE_PENDING);
+        $service = is_array($order['service'] ?? null) ? $order['service'] : null;
+        $reason = isset($order['failureReason']) && $order['failureReason'] !== null ? (string) $order['failureReason'] : null;
+
+        if ($status === self::STATE_FAILED) {
+            $failure = self::describeFailure($reason);
             if ($service !== null && isset($service['type'], $service['id'])) {
-                return [
-                    'state' => self::STATE_RESOLVED,
-                    'serviceType' => (string) $service['type'],
-                    'serviceId' => (string) $service['id'],
-                    'failureReason' => null,
-                ];
+                // The service exists (and is billed) but could not be linked: name it, so it is not forgotten.
+                $failure .= '; ZapX service ' . $service['type'] . ' ' . $service['id'] . ' exists and is not linked to this '
+                    . 'billing service, assign or cancel it in the ZapX dashboard';
             }
 
+            return ['state' => self::STATE_FAILED, 'serviceType' => null, 'serviceId' => null, 'failureReason' => $failure];
+        }
+        if ($service !== null && isset($service['type'], $service['id'])) {
             return [
-                'state' => $status === self::STATE_FAILED ? self::STATE_FAILED : self::STATE_PENDING,
-                'serviceType' => null,
-                'serviceId' => null,
-                'failureReason' => isset($order['failureReason']) ? (string) $order['failureReason'] : null,
+                'state' => self::STATE_RESOLVED,
+                'serviceType' => (string) $service['type'],
+                'serviceId' => (string) $service['id'],
+                'failureReason' => null,
             ];
-        } catch (ApiException $e) {
-            // Fallback: API without `GET /reseller/orders/{id}` (route missing = 404 without a code), or an order that
-            // has no reseller row (`reseller_order_not_found`, e.g. placed by an older module version).
-            if (!$e->isNotFound() || !in_array($e->getErrorCode(), [null, 'not_found', 'reseller_order_not_found'], true)) {
-                throw $e;
-            }
-        }
-
-        // TODO(contract): drop this fallback once `GET /reseller/orders/{id}` is live everywhere.
-        $order = $this->client->getOrder($orderId);
-        foreach (($order['items'] ?? []) as $item) {
-            $type = $item['resourceType'] ?? null;
-            $id = $item['resourceId'] ?? null;
-            if (is_string($type) && ServiceTypes::isKnown($type) && is_string($id) && $id !== '') {
-                return ['state' => self::STATE_RESOLVED, 'serviceType' => $type, 'serviceId' => $id, 'failureReason' => null];
-            }
-        }
-        $status = (string) ($order['status'] ?? '');
-        if (in_array($status, ['failed', 'canceled', 'cancelled', 'refunded'], true)) {
-            return ['state' => self::STATE_FAILED, 'serviceType' => null, 'serviceId' => null, 'failureReason' => 'order status ' . $status];
         }
 
         return ['state' => self::STATE_PENDING, 'serviceType' => null, 'serviceId' => null, 'failureReason' => null];
+    }
+
+    private static function describeFailure(?string $reason): string
+    {
+        switch ($reason) {
+            case null:
+            case '':
+                return 'unknown reason';
+            case 'service_not_ready_within_24h':
+                return 'no service was created within 24 hours (service_not_ready_within_24h); check the order in the ZapX dashboard';
+            case 'reseller_external_service_id_taken':
+                return 'the externalServiceId is already linked to another ZapX service (reseller_external_service_id_taken)';
+            case 'order_not_found':
+                return 'the order no longer exists (order_not_found)';
+        }
+        if (strpos($reason, 'order_') === 0) {
+            return 'the order was ' . substr($reason, 6) . ' (' . $reason . ')';
+        }
+
+        return $reason;
+    }
+
+    private static function paymentMessage(string $orderId, string $status): string
+    {
+        return $status === 'requires_action'
+            ? 'The payment of ZapX order ' . $orderId . ' needs an additional confirmation (3-D Secure). Confirm it in the '
+                . 'ZapX dashboard (Billing), or cancel the order there. Once paid, the service is linked automatically. '
+                . 'Tip: use a payment method without challenges or account balance for API orders.'
+            : 'The payment of ZapX order ' . $orderId . ' did not go through (status ' . $status . '). Pay the open invoice '
+                . 'in the ZapX dashboard (Billing) or fix the payment method; the service is linked automatically once paid. '
+                . 'An unpaid order fails after 24 hours, then "Create" places a new one.';
     }
 
     /** Reseller-side suspension (flag) plus, by default, stopping the server. Billing with ZAP continues. */
@@ -276,7 +322,7 @@ final class Provisioner
      * the API), stop the server now, flag it suspended and release the `externalServiceId` so the billing
      * system can provision the same service id again.
      *
-     * @param array{rating?: int, feedback?: ?string, stop?: bool} $options
+     * @param array{rating?: ?int, feedback?: ?string, stop?: bool} $options
      * @return array{endsAt: ?string, alreadyCancelled: bool}
      */
     public function terminate(string $serviceType, string $serviceId, string $externalServiceId, array $options = []): array
@@ -289,10 +335,10 @@ final class Provisioner
                 $billing = $this->client->cancelAtTermEnd(
                     $serviceType,
                     $serviceId,
-                    (int) ($options['rating'] ?? 3),
+                    isset($options['rating']) ? (int) $options['rating'] : null,
                     $options['feedback'] ?? null
                 );
-                $endsAt = $billing['billing']['cancellation']['effectiveAt'] ?? ($billing['cancellation']['effectiveAt'] ?? null);
+                $endsAt = $billing['billing']['cancellation']['effectiveAt'] ?? null;
             } catch (ApiException $e) {
                 if (!in_array($e->getErrorCode(), ['cancellation_already_pending', 'billing_no_active_subscription'], true)) {
                     throw $e;
@@ -321,30 +367,102 @@ final class Provisioner
     }
 
     /**
-     * Switches the package (`targetPackageKey` = the plan slug of the catalog) and optionally the term.
-     * Upgrades are charged to the reseller account immediately.
+     * Switches the package and optionally the term. Upgrades are charged to the reseller account immediately.
      *
-     * TODO(contract): plan slug and plan-change package key are built by the same helper in ZapX
-     * (`buildPlanSlugFromPriceName`); confirm they stay identical.
+     * The package key is not the same for every product: some accept the catalog `planSlug` (e.g. `dbot-2gb`), others
+     * the name based key of `GET /<type>/{id}/plan-change-options` (e.g. `middle` for `ts-30`). Every candidate is
+     * checked with `plan-change-preview` (no side effects) and the first accepted one is used.
+     *
+     * @return array<string, mixed> `planChange` of the answer (`changeId`, `status`, `hostedInvoiceUrl`, ...)
      */
     public function changePlan(
         string $serviceType,
         string $serviceId,
         string $planSlug,
         ?string $billingCycleSlug = null,
-        bool $requestImmediateStart = true
+        bool $requestImmediateStart = true,
+        ?string $productSlug = null
     ): array {
-        $target = ['pricingMode' => 'package', 'targetPackageKey' => $planSlug];
-        if ($billingCycleSlug !== null && isset(ServiceTypes::BILLING_CYCLE_DAYS[$billingCycleSlug])) {
-            $target['targetBillingIntervalCount'] = ServiceTypes::BILLING_CYCLE_DAYS[$billingCycleSlug];
-        }
-        $body = ['target' => $target];
-        if ($requestImmediateStart) {
-            $body['requestImmediateStart'] = true;
-        }
-        $data = $this->client->createPlanChange($serviceType, $serviceId, $body);
+        $interval = $billingCycleSlug !== null && isset(ServiceTypes::BILLING_CYCLE_DAYS[$billingCycleSlug])
+            ? ServiceTypes::BILLING_CYCLE_DAYS[$billingCycleSlug]
+            : null;
+        $lastError = null;
+        $candidates = [$planSlug];
+        for ($i = 0; $i < count($candidates); $i++) {
+            $key = $candidates[$i];
+            $target = ['pricingMode' => 'package', 'targetPackageKey' => $key];
+            if ($interval !== null) {
+                $target['targetBillingIntervalCount'] = $interval;
+            }
+            try {
+                $preview = $this->client->previewPlanChange($serviceType, $serviceId, ['target' => $target]);
+            } catch (ApiException $e) {
+                if ($e->getStatus() !== 400 && $e->getStatus() !== 422) {
+                    throw $e;
+                }
+                $lastError = $e;
+                if ($i === 0) {
+                    // The plan slug was refused: add the name based keys of the plan-change options.
+                    try {
+                        $candidates = $this->packageKeyCandidates($serviceType, $serviceId, $planSlug, $productSlug);
+                    } catch (ApiException $optionsError) {
+                        // Keep the original refusal as the reason.
+                    }
+                }
+                continue;
+            }
+            $preview = $preview['preview'] ?? $preview;
+            if (isset($preview['allowed']) && $preview['allowed'] === false) {
+                $reasons = [];
+                foreach ((array) ($preview['blockingReasons'] ?? []) as $reason) {
+                    $reasons[] = is_array($reason) ? trim(($reason['code'] ?? '') . ' ' . ($reason['message'] ?? '')) : (string) $reason;
+                }
+                throw new ProvisioningException('ZapX refuses the plan change to "' . $planSlug . '": ' . ($reasons !== [] ? implode('; ', $reasons) : 'not allowed'));
+            }
+            $body = ['target' => $target];
+            if ($requestImmediateStart) {
+                $body['requestImmediateStart'] = true;
+            }
+            $data = $this->client->createPlanChange($serviceType, $serviceId, $body);
 
-        return $data['planChange'] ?? $data;
+            return $data['planChange'] ?? $data;
+        }
+
+        throw new ProvisioningException(
+            'Plan "' . $planSlug . '" is not a plan change target of ' . $serviceType . ' ' . $serviceId
+            . ($lastError !== null ? ' (' . $lastError->describe() . ')' : ''),
+            false,
+            null,
+            $lastError
+        );
+    }
+
+    /**
+     * Package keys to try for a catalog plan: the plan slug itself, then the key of the plan-change option whose
+     * label is the catalog name of the plan (needs `$productSlug`).
+     *
+     * @return string[]
+     */
+    public function packageKeyCandidates(string $serviceType, string $serviceId, string $planSlug, ?string $productSlug = null): array
+    {
+        $candidates = [$planSlug];
+        $options = $this->client->getPlanChangeOptions($serviceType, $serviceId);
+        $options = $options['options'] ?? $options;
+        $targets = is_array($options['packageTargets'] ?? null) ? $options['packageTargets'] : [];
+        if ($productSlug !== null && $productSlug !== '') {
+            foreach ($this->client->listPlans($productSlug) as $plan) {
+                if (($plan['planSlug'] ?? null) !== $planSlug) {
+                    continue;
+                }
+                foreach ($targets as $target) {
+                    if (isset($target['key'], $target['label']) && (string) $target['label'] === (string) ($plan['name'] ?? '')) {
+                        $candidates[] = (string) $target['key'];
+                    }
+                }
+            }
+        }
+
+        return array_values(array_unique($candidates));
     }
 
     /** Power action that treats "already in that state" conflicts as success. */

@@ -11,9 +11,9 @@ system.
 | [`sdk/php/`](sdk/php) | Dependency-free PHP 8.1+ client (`ZapX\Reseller\`), used by both modules, usable on its own |
 | [`docker/`](docker) | Local Paymenter test setup and notes for WHMCS |
 
-> Status: **0.1.0, preview.** Built against the ZapX reseller API phase 2 contract. Parts of that contract are still
-> being rolled out on the ZapX side; they are marked `TODO(contract)` in the code and listed under
-> [Known gaps](#known-gaps).
+> Status: **1.0.0.** Built against the live ZapX reseller API (phases 1-3: reseller mode, end customers,
+> order-time assignment, volume tiers, balance, white-label panel). The whole lifecycle was tested end to end against
+> ZapX production, see [Tested](#tested).
 
 ## How it works
 
@@ -25,13 +25,20 @@ system.
   double-clicked "Create" never buys twice. ZapX links the service to the end customer as soon as it exists.
 - Provisioning is asynchronous: the module waits a few seconds, then finishes in the background (webhook
   `service.ready`, plus a periodic sweep as backup).
+- Your clients manage their servers in your **white-label panel** (`<slug>.lanepanel.com` or your own domain, set up
+  in the ZapX dashboard under *Settings > Reseller*). "Open Control Panel" signs them in with a one-time link and
+  opens the page of that server.
 
 ## Requirements
 
 - An **active ZapX reseller account** (ZapX dashboard, *Settings > Reseller*). Activation needs a verified e-mail,
   2FA or a passkey, at least one paid invoice, accepted reseller terms and DPA and an abuse contact.
-- A **saved payment method** or account balance on the reseller account. Payments that need an interactive
-  3-D Secure confirmation cannot complete through the API.
+- **Account balance** (recommended) or a saved payment method on the reseller account. Card payments that need an
+  interactive 3-D Secure confirmation cannot complete through the API; ZapX may request 3-D Secure on the first card
+  payment of an account and on card payments above 500 EUR. Top up the balance in the ZapX dashboard (*Settings >
+  Reseller > Balance*, optionally with automatic top-up), then orders are paid from it without any challenge.
+- For "Open Control Panel": an active **panel domain** with a brand (ZapX dashboard, *Settings > Reseller >
+  Panel branding*).
 - An **API token** (ZapX dashboard, *API access*) with these permissions:
 
   | Purpose | Permissions |
@@ -43,8 +50,7 @@ system.
 
   Example for gameservers: `gameserver.view gameserver.start gameserver.stop gameserver.restart
   gameserver.plan_change gameserver.billing.cancel gameserver.billing.renew`.
-- PHP 8.1+ with `curl` and `json`. WHMCS 8.x, or Paymenter v1 (tested against the `master` extension API,
-  release v1.6.0).
+- PHP 8.1+ with `curl` and `json`. WHMCS 8.x, or Paymenter v1 (tested with v1.6.1, PHP 8.3).
 
 API base URL: `https://zap-hosting.com/api/v1` (production). Staging and other environments use their own base URL,
 which you can enter in full.
@@ -58,6 +64,7 @@ which you can enter in full.
    - **Password**: your ZapX API token
    - **Access Hash**: the webhook secret (`zapx_whsec_...`), see [Webhooks](#webhooks)
    - **Username** (optional): ID prefix such as `whmcs1:` if several billing systems share one ZapX account.
+     Use a new prefix after reinstalling the billing system, because its service IDs start again at 1.
      Never change it once services exist.
    - Click **Test Connection**: it checks the token and that reseller mode is active.
 3. Create a product (type *Other*), tab *Module Settings*, module **ZapX Reseller**, then pick
@@ -80,21 +87,26 @@ which you can enter in full.
    `ZapX Customer ID`, `ZapX Order Generation`. Do not edit them by hand.
 6. `hooks.php` is loaded automatically: the WHMCS cron (`AfterCronJob`) links pending orders, `ClientEdit` keeps
    end-customer name and e-mail in sync.
+7. Single sign-on: the client area shows **Open Control Panel** (WHMCS `ServiceSingleSignOn`), the admin service page
+   **Open Panel as Client** (`AdminSingleSignOn`). Both create a one-time link (5 minutes, single use) into your
+   white-label panel on the page of the service.
 
 Module calls are logged in *Utilities > Logs > Module Log* (the API token and webhook secret are masked).
 
 ## Installation: Paymenter
 
 1. Copy `paymenter/extensions/Servers/ZapX` to `<paymenter>/extensions/Servers/ZapX` (SDK bundled in `lib/zapx-sdk`).
-2. Admin: *Servers > New*, extension **ZapX Reseller**: API base URL, API token, webhook secret, optional ID prefix.
-   Saving runs the connection test.
+2. Admin: *Servers > New*, extension **ZapX Reseller**: API base URL, API token, webhook secret, optional ID prefix
+   (use a new one after reinstalling Paymenter). Saving runs the connection test.
 3. Products: assign the ZapX server and pick product type, ZapX product, plan, billing cycle, region and game.
    Configurable options override per service via their environment variable: `plan`, `region`, `game`,
    `server_name`, `configuration.<key>`.
 4. Make sure Paymenter's scheduler runs (`* * * * * php artisan schedule:run`), it drives the pending-order
    sweep (every 5 minutes) next to the webhook.
-5. Optional *Panel link* adds a "Manage server" button (`{type}`, `{id}` placeholders) for the coming ZapX
-   white-label panel.
+5. *Control panel button* (on by default) adds **Open control panel** to the client's service page: a one-time
+   sign-in into your white-label panel on the page of that server. Power actions and the panel button report errors
+   as a notification on the service page. Below the actions, the service page shows a server card (status, address
+   with copy button, game, slots, location), loaded live from ZapX.
 
 ## Lifecycle mapping
 
@@ -104,18 +116,24 @@ Module calls are logged in *Utilities > Logs > Module Log* (the API token and we
 | Pending order finished | webhook `service.ready` or periodic sweep -> `GET /reseller/orders/{orderId}` -> store the ZapX service |
 | Suspend | `PUT /reseller/assignments/{type}/{id}/suspension` `{suspended: true, reason}` + `POST /<type>/{id}/stop` (configurable). ZAP keeps billing the reseller. |
 | Unsuspend | `PUT .../suspension` `{suspended: false}` + `POST /<type>/{id}/start` |
-| Terminate | `POST /<type>/{id}/billing/cancel` (cancel **at the end of the ZapX term**, nothing is deleted or refunded immediately) + `stop` + suspension flag + `externalServiceId` renamed to `<id>:terminated:<time>`; the billing service is unlinked and gets a new idempotency generation |
-| Change package (upgrade/downgrade) | `POST /<type>/{id}/plan-changes` `{target: {pricingMode: "package", targetPackageKey: <planSlug>, targetBillingIntervalCount}, requestImmediateStart}`; upgrades are charged to the reseller immediately |
-| Client area | `GET /<type>/{id}` (name, status, address) + power buttons `POST /<type>/{id}/start|stop|restart` |
+| Terminate | `POST /<type>/{id}/billing/cancel` `{confirm: true}` (cancel **at the end of the ZapX term**, nothing is deleted or refunded immediately) + `stop` + suspension flag + `externalServiceId` renamed to `<id>:terminated:<time>`; the billing service is unlinked and gets a new idempotency generation |
+| Change package (upgrade/downgrade) | `GET /<type>/{id}/plan-change-options` + `POST /<type>/{id}/plan-change-preview` (finds the accepted package key: the plan slug, or the option key with the plan's name) -> `POST /<type>/{id}/plan-changes` `{target: {pricingMode: "package", targetPackageKey, targetBillingIntervalCount}, requestImmediateStart}`; upgrades are charged to the reseller immediately |
+| Client area | `GET /<type>/{id}` (server card: name, status, address, details) + power buttons `POST /<type>/{id}/start|stop|restart` |
+| Open control panel (single sign-on) | `POST /reseller/customers/{customerId}/login-url` `{redirectPath: "/gameservers/{id}", locale}` -> redirect to the one-time link |
 | Admin area (WHMCS) | order id, service, status, assignment, current term / cancellation (`GET /<type>/{id}/billing`) |
 | Test connection | `GET /reseller` (active, status) |
 
 `<type>` collections: `gameservers`, `vservers`, `teamspeak-servers`, `discord-bots`, `dedicated-servers`.
 
-Idempotency: ZapX replays the answer of an order key for 24 h. A payment that failed or needs 3-D Secure, a failed
-order, a changed order payload (`422 idempotency_key_reused`) or a termination move the service to a new key
-generation, so the next "Create" places a fresh order. `409 order_outcome_unknown` never does: check the ZapX
-dashboard first.
+Idempotency: ZapX replays the answer of an order key for 24 h, so a timeout or a double click never buys twice. A
+failed order (`GET /reseller/orders/{id}` `status: failed`), a changed order payload (`422 idempotency_key_reused`) or
+a termination move the service to a new key generation, so the next "Create" places a fresh order. `409
+order_outcome_unknown` never does: check the ZapX dashboard first.
+
+Unpaid orders: when the payment of an order needs 3-D Secure or fails, ZapX keeps the order open and reserves the
+`externalServiceId` for it. The module keeps that order too: "Create" shows the reason and leaves the service pending.
+Pay the open invoice in the ZapX dashboard and the service is linked automatically (cron / scheduler). An order that is
+never paid fails after at most 24 hours; then "Create" places a new one.
 
 ## Webhooks
 
@@ -125,9 +143,11 @@ Create a webhook in the ZapX dashboard (*API access > Webhooks*) and subscribe a
 - Paymenter: `https://<your-paymenter>/extensions/zapx/webhook`, secret into the server's *Webhook secret*
 
 Deliveries are verified (`X-ZapX-Webhook-Signature: t=<unix>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">`, 5 minute
-replay window). Handled events: `service.ready` (link the service), `service.suspended`, `service.cancelled`,
-`service.expiring`, `service.crashed`, `reseller.balance_low`, `reseller.tier_changed` (logged for the admin: WHMCS
-activity log, Paymenter application log). Deliveries may repeat; handling is idempotent.
+replay window). Handled events: `service.ready` (link the service; `data.orderId`, `data.reseller.externalServiceId`),
+`service.suspended`, `service.cancelled`, `service.expiring`, `service.crashed`, `reseller.balance_low` (available
+balance, threshold), `reseller.tier_changed` (old and new tier percentage) - logged for the admin (WHMCS activity log,
+Paymenter application log). Deliveries may repeat; handling is idempotent. The webhook is optional: without it the
+cron / scheduler sweep links new services within about 5 minutes.
 
 Using the SDK directly:
 
@@ -157,7 +177,7 @@ $event = $verifier->parse(file_get_contents('php://input'), $_SERVER['HTTP_X_ZAP
 ## SDK
 
 ```php
-require 'sdk/php/autoload.php'; // or composer require zaphosting/zapx-reseller-sdk
+require 'sdk/php/autoload.php'; // or the SDK ZIP of the GitHub release (not on Packagist yet)
 
 $client = new ZapX\Reseller\Client(getenv('ZAPX_API_TOKEN'));            // production base URL by default
 $customer = $client->ensureCustomer('42', 'Jane Doe', 'jane@example.com');
@@ -173,24 +193,43 @@ Errors throw `ZapX\Reseller\ApiException` (`getStatus()`, `getErrorCode()`, `get
 
 ## Known gaps
 
-- `TODO(contract)`: `POST /orders` `reseller` block, `GET /reseller/orders/{orderId}`, `service.ready` data
-  `orderId` / `reseller`, and the events `reseller.balance_low` / `reseller.tier_changed` belong to reseller phase 2.
-  Until `GET /reseller/orders/{id}` is live, the modules fall back to `GET /orders/{orderId}` (`items[].resourceType`
-  / `resourceId`) and assign the service themselves.
-- Terminate cancels at the end of the ZapX term (no immediate deletion via the API); the server is stopped and
-  flagged right away.
-- The cancel endpoint requires a rating (1-5); the modules send a neutral 3 with a fixed feedback text.
-- No end-customer login yet: the white-label panel follows in ZapX phase 3. Until then the client area shows status
-  and power buttons only.
+- Terminate cancels at the end of the ZapX term (no immediate deletion via the API); the server is stopped, flagged
+  and unlinked right away.
+- Discord bot orders send no `service.ready` webhook today; they are linked by the cron / scheduler sweep (about 5-7
+  minutes after the order).
+- The white-label panel covers gameservers, vServers, TeamSpeak and Discord bots; dedicated servers and domains have no
+  panel page (no "Open Control Panel" for them) and cannot be ordered by these modules.
 - Custom resource configurations (`resourceConfig`) are passed through on create, but plan changes support package
   plans only.
+- WHMCS: the module functions are tested live against ZapX with WHMCS-like parameters (`tests/live/whmcs_lifecycle.php`);
+  report problems with a specific WHMCS version as a GitHub issue.
+
+## Tested
+
+1.0.0 was tested end to end against ZapX production with a test reseller account (December 2026):
+
+| Step | WHMCS module | Paymenter extension |
+|---|---|---|
+| Test connection | yes | yes |
+| Create (end customer, order, link) | TeamSpeak, linked synchronously | Discord bot (linked by the sweep), Minecraft gameserver (linked synchronously, `service.ready` webhook delivered and verified) |
+| Create again / retry after a timeout | no second order | no second order (order call timed out, retry with the same key) |
+| Unpaid order (3-D Secure) | kept, reason shown, no second order | - |
+| Power start / stop / restart | yes | yes (errors shown as notification) |
+| Suspend / unsuspend | flag + stop/start | flag + stop/start |
+| Change package | `ts-10` -> `ts-30` | `dbot-1gb` -> `dbot-2gb` |
+| Open control panel | one-time link | button -> server page in the white-label panel |
+| Terminate | cancelled at term end, unlinked | cancelled at term end, unlinked |
 
 ## Development
 
 ```bash
 scripts/sync-sdk.sh    # copy sdk/php into both module bundles after an SDK change
 scripts/check.sh       # php -l on every file, offline SDK tests, bundle freshness
+scripts/package.sh     # release ZIPs into dist/ (WHMCS, Paymenter, SDK) + SHA256SUMS
 ```
+
+Live test of the WHMCS module against a real ZapX account (places real orders, use a test account):
+`ZAPX_API_TOKEN=... ZAPX_E2E_ORDER='{"type":"teamspeak","productSlug":"teamspeak","planSlug":"ts-10"}' php tests/live/whmcs_lifecycle.php`
 
 ## Support
 

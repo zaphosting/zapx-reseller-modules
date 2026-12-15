@@ -17,6 +17,7 @@ use ZapX\Reseller\ApiException;
 use ZapX\Reseller\Client;
 use ZapX\Reseller\Provisioner;
 use ZapX\Reseller\ProvisioningException;
+use ZapX\Reseller\ServiceSummary;
 use ZapX\Reseller\ServiceTypes;
 use ZapX\Reseller\WebhookSignatureException;
 use ZapX\Reseller\WebhookVerifier;
@@ -33,7 +34,7 @@ use ZapX\Reseller\WebhookVerifier;
 #[ExtensionMeta(
     name: 'ZapX Reseller',
     description: 'Resell ZapX gameservers, vServers, TeamSpeak servers and Discord bots under your brand.',
-    version: '0.1.0',
+    version: '1.0.0',
     author: 'ZAP-Hosting GmbH',
     url: 'https://github.com/zaphosting/zapx-reseller-modules',
 )]
@@ -223,10 +224,11 @@ class ZapX extends Server
                 'default' => true,
             ],
             [
-                'name' => 'panel_url',
-                'type' => 'text',
-                'label' => 'Panel link (optional)',
-                'description' => 'Button "Manage server" for the client, placeholders {type} and {id}. Leave empty until the ZapX white-label panel is live.',
+                'name' => 'panel_button',
+                'type' => 'checkbox',
+                'label' => 'Control panel button',
+                'description' => 'Show "Open control panel": one-time sign-in of the client into your white-label panel (needs an active panel domain in ZapX, Settings > Reseller).',
+                'default' => true,
             ],
         ]);
     }
@@ -261,7 +263,10 @@ class ZapX extends Server
             return $this->notificationData($service);
         }
         if ($this->property($service, self::PROP_ORDER_ID) !== '') {
-            $this->ensureLinkedService($service);
+            // Never order twice: link the existing order; an unpaid one keeps the service pending with the reason.
+            if ($this->ensureLinkedService($service, true) === null && $this->lastPaymentMessage !== null) {
+                throw new Exception($this->lastPaymentMessage);
+            }
 
             return $this->notificationData($service);
         }
@@ -293,6 +298,10 @@ class ZapX extends Server
         if ($result['state'] === Provisioner::STATE_RESOLVED) {
             $this->setProperty($service, self::PROP_SERVICE, $result['serviceType'] . ':' . $result['serviceId'], 'ZapX service');
         }
+        if ($result['state'] === Provisioner::STATE_PAYMENT_REQUIRED) {
+            // Order kept (its pending assignment holds the service id); the sweep links it once it is paid.
+            throw new Exception((string) $result['message']);
+        }
 
         // Pending = paid and provisioning; the webhook or the scheduled sweep links the service later.
         return $this->notificationData($service);
@@ -321,10 +330,7 @@ class ZapX extends Server
     public function terminateServer(Service $service, $settings, $properties)
     {
         [$type, $id] = $this->requireLinkedService($service);
-        $result = $this->provisioner()->terminate($type, $id, $this->externalServiceId($service), [
-            'rating' => 3,
-            'feedback' => 'Terminated via Paymenter (service #' . $service->id . ')',
-        ]);
+        $result = $this->provisioner()->terminate($type, $id, $this->externalServiceId($service));
         $this->setProperty($service, self::PROP_SERVICE, '', 'ZapX service');
         $this->setProperty($service, self::PROP_ORDER_ID, '', 'ZapX order');
         $this->setProperty($service, self::PROP_GENERATION, (string) ($this->generation($service) + 1), 'ZapX order generation');
@@ -345,7 +351,8 @@ class ZapX extends Server
             $id,
             (string) $order['planSlug'],
             $order['billingCycleSlug'],
-            $this->flag($settings, 'request_immediate_start', true)
+            $this->flag($settings, 'request_immediate_start', true),
+            (string) $order['productSlug']
         );
 
         return true;
@@ -353,7 +360,6 @@ class ZapX extends Server
 
     public function getActions(Service $service, $settings = [], $properties = []): array
     {
-        $actions = [];
         try {
             $linked = $this->ensureLinkedService($service);
         } catch (\Throwable $e) {
@@ -364,34 +370,109 @@ class ZapX extends Server
         }
         [$type, $id] = $linked;
 
-        try {
-            $details = $this->client()->getService($type, $id);
-            $actions[] = ['type' => 'text', 'label' => 'Status', 'text' => (string) ($details['status'] ?? 'unknown')];
-            $address = (string) ($details['address'] ?? ($details['primaryAddress'] ?? ($details['ip'] ?? '')));
-            if ($address !== '') {
-                $actions[] = ['type' => 'text', 'label' => 'Address', 'text' => $address];
-            }
-        } catch (\Throwable $e) {
-            $actions[] = ['type' => 'text', 'label' => 'Status', 'text' => 'temporarily unavailable'];
+        // The server card (tab) shows status, address and details; the buttons stay in Paymenter's action area.
+        $actions = [['type' => 'view', 'name' => 'server', 'label' => 'Server', 'function' => 'serverView']];
+        if ($this->flag($settings, 'panel_button', true) && ServiceTypes::panelPath($type, $id) !== null) {
+            // The link is created on click (valid 5 minutes, single use).
+            $actions[] = ['type' => 'button', 'label' => 'Open control panel', 'function' => 'openPanel'];
         }
-
         if (ServiceTypes::supportsPower($type)) {
             $actions[] = ['type' => 'button', 'label' => 'Start', 'function' => 'powerStart'];
             $actions[] = ['type' => 'button', 'label' => 'Stop', 'function' => 'powerStop'];
             $actions[] = ['type' => 'button', 'label' => 'Restart', 'function' => 'powerRestart'];
         }
 
-        $panelUrl = trim((string) ($settings['panel_url'] ?? ''));
-        if ($panelUrl !== '') {
-            $actions[] = [
-                'type' => 'button',
-                'label' => 'Manage server',
-                'url' => str_replace(['{type}', '{id}'], [rawurlencode($type), rawurlencode($id)], $panelUrl),
-                'target' => '_blank',
-            ];
+        return $actions;
+    }
+
+    /** Server card of the service page: name, status badge, address with copy button, details. */
+    public function serverView(Service $service, $settings = [], $properties = [], $view = null): string
+    {
+        $linked = $this->requireLinkedService($service);
+        try {
+            $summary = ServiceSummary::fromDetail($linked[0], $this->client()->getService($linked[0], $linked[1]));
+        } catch (\Throwable $e) {
+            return self::cardShell('<p style="margin:0;opacity:.75">Server details are temporarily unavailable. Please try again in a moment.</p>');
         }
 
-        return $actions;
+        return self::renderCard($summary);
+    }
+
+    /** @param array{name: string, statusLabel: string, tone: string, address: ?string, details: array<string, string>} $summary */
+    public static function renderCard(array $summary): string
+    {
+        $e = static fn (string $v): string => htmlspecialchars($v, ENT_QUOTES, 'UTF-8');
+        $colors = [
+            ServiceSummary::TONE_OK => '#16a34a',
+            ServiceSummary::TONE_OFF => '#6b7280',
+            ServiceSummary::TONE_BUSY => '#d97706',
+            ServiceSummary::TONE_ERROR => '#dc2626',
+        ];
+        $color = $colors[$summary['tone']] ?? $colors[ServiceSummary::TONE_BUSY];
+        $badge = '<span style="display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;font-size:13px;'
+            . 'font-weight:600;color:' . $color . ';background:' . $color . '1f;border:1px solid ' . $color . '55">'
+            . '<span style="width:8px;height:8px;border-radius:50%;background:' . $color . '"></span>' . $e($summary['statusLabel']) . '</span>';
+
+        $html = '<div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px">'
+            . '<div style="font-size:20px;font-weight:700;line-height:1.3">' . $e($summary['name'] !== '' ? $summary['name'] : 'Server') . '</div>'
+            . $badge . '</div>';
+
+        if ($summary['address'] !== null) {
+            $html .= '<div style="margin-bottom:16px">'
+                . '<div style="font-size:12px;text-transform:uppercase;letter-spacing:.06em;opacity:.6;margin-bottom:6px">Address</div>'
+                . '<div style="display:inline-flex;align-items:center;gap:8px;padding:8px 12px;border-radius:8px;border:1px solid rgba(127,127,127,.35);'
+                . 'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:15px">'
+                . '<span>' . $e($summary['address']) . '</span>'
+                . '<button type="button" title="Copy" style="cursor:pointer;border:0;background:transparent;color:inherit;opacity:.7;padding:0 2px;font-size:13px" '
+                . 'onclick="navigator.clipboard&&navigator.clipboard.writeText(' . $e(json_encode($summary['address'])) . ');this.textContent=\'Copied\';'
+                . 'setTimeout(()=>this.textContent=\'Copy\',1500)">Copy</button></div></div>';
+        }
+
+        if ($summary['details'] !== []) {
+            $html .= '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px">';
+            foreach ($summary['details'] as $label => $value) {
+                $html .= '<div style="padding:10px 12px;border-radius:8px;border:1px solid rgba(127,127,127,.25)">'
+                    . '<div style="font-size:12px;text-transform:uppercase;letter-spacing:.06em;opacity:.6;margin-bottom:4px">' . $e((string) $label) . '</div>'
+                    . '<div style="font-weight:600">' . $e((string) $value) . '</div></div>';
+            }
+            $html .= '</div>';
+        }
+
+        return self::cardShell($html);
+    }
+
+    private static function cardShell(string $inner): string
+    {
+        return '<div style="padding:20px">' . $inner . '</div>';
+    }
+
+    /** One-time sign-in link of the service owner into the white-label panel, opening this service. */
+    public function openPanel(Service $service, $settings = [], $properties = []): string
+    {
+        if ($service->status !== Service::STATUS_ACTIVE) {
+            $this->notifyClient('The control panel is only available for active services.', 'error');
+
+            return route('services.show', $service);
+        }
+        [$type, $id] = $this->requireLinkedService($service);
+        $path = ServiceTypes::panelPath($type, $id);
+        if ($path === null) {
+            throw new Exception('This service type has no page in the control panel.');
+        }
+        try {
+            $link = $this->client()->createCustomerLoginUrl($this->endCustomerId($service), $path, $this->locale($service));
+        } catch (ApiException $e) {
+            Log::warning('ZapX Reseller: panel link for service #' . $service->id . ' failed: ' . $e->describe());
+            $this->notifyClient(match ($e->getErrorCode()) {
+                'reseller_customer_login_disabled' => 'The control panel login is disabled for this account.',
+                'reseller_no_panel_domain' => 'The control panel is not set up yet.',
+                default => 'The control panel is temporarily unavailable.',
+            }, 'error');
+
+            return route('services.show', $service);
+        }
+
+        return (string) $link['url'];
     }
 
     public function powerStart(Service $service, $settings = [], $properties = []): string
@@ -412,10 +493,22 @@ class ZapX extends Server
     private function power(Service $service, string $action): string
     {
         [$type, $id] = $this->requireLinkedService($service);
-        $this->client()->power($type, $id, $action);
+        try {
+            $this->client()->power($type, $id, $action);
+            $this->notifyClient(ucfirst($action) . ' requested. It can take a moment until the status changes.', 'success');
+        } catch (ApiException $e) {
+            // e.g. a Discord bot without bot token, or the server is already in that state.
+            $this->notifyClient($e->getMessage(), 'error');
+        }
 
         // Paymenter redirects to the returned URL.
         return route('services.show', $service);
+    }
+
+    /** Flash message shown on the next page (Paymenter's HasNotifications reads `notification` from the session). */
+    private function notifyClient(string $message, string $type): void
+    {
+        session()->put('notification', ['message' => $message, 'type' => $type]);
     }
 
     // ------------------------------------------------------------------
@@ -453,7 +546,7 @@ class ZapX extends Server
 
         try {
             if ($type === 'service.ready') {
-                // TODO(contract): `data.reseller.externalServiceId` / `data.orderId` arrive with reseller phase 2.
+                // data: { orderId, reseller: { customerId, externalServiceId, status } }; ZapX assigned the service already.
                 $service = null;
                 $externalServiceId = (string) ($data['reseller']['externalServiceId'] ?? '');
                 $prefix = $extension->prefix();
@@ -537,6 +630,37 @@ class ZapX extends Server
         return new Provisioner($this->client());
     }
 
+    /** Reason of the last ensureLinkedService() call that found an unpaid order (null otherwise). */
+    private ?string $lastPaymentMessage = null;
+
+    /** ZapX end customer of the service (stored on create; looked up by the user id for older services). */
+    private function endCustomerId(Service $service): string
+    {
+        $stored = $this->property($service, self::PROP_CUSTOMER_ID);
+        if ($stored !== '') {
+            return $stored;
+        }
+        $user = $service->user;
+        $customer = $this->client()->ensureCustomer(
+            $this->prefix() . $user->id,
+            trim((string) $user->name) !== '' ? (string) $user->name : ('User ' . $user->id),
+            $user->email
+        );
+        $this->setProperty($service, self::PROP_CUSTOMER_ID, (string) $customer['id'], 'ZapX end customer');
+
+        return (string) $customer['id'];
+    }
+
+    private function locale(Service $service): ?string
+    {
+        $locale = str_replace('_', '-', (string) (($service->user->language ?? null) ?: app()->getLocale()));
+        if (preg_match('/^([a-z]{2})(?:-([A-Za-z]{2}))?$/', strtolower($locale), $m)) {
+            return isset($m[2]) ? $m[1] . '-' . strtoupper($m[2]) : $m[1];
+        }
+
+        return null;
+    }
+
     private function prefix(): string
     {
         return trim((string) ($this->config('id_prefix') ?? ''));
@@ -575,8 +699,9 @@ class ZapX extends Server
     }
 
     /** @return array{0: string, 1: string}|null */
-    public function ensureLinkedService(Service $service): ?array
+    public function ensureLinkedService(Service $service, bool $checkPayment = false): ?array
     {
+        $this->lastPaymentMessage = null;
         $linked = $this->linkedService($service);
         if ($linked !== null) {
             return $linked;
@@ -586,7 +711,12 @@ class ZapX extends Server
             return null;
         }
         $customerId = $this->property($service, self::PROP_CUSTOMER_ID);
-        $resolution = $this->provisioner()->resolve($orderId, $customerId !== '' ? $customerId : null, $this->externalServiceId($service));
+        $resolution = $this->provisioner()->resolve($orderId, $customerId !== '' ? $customerId : null, $this->externalServiceId($service), $checkPayment);
+        if ($resolution['state'] === Provisioner::STATE_PAYMENT_REQUIRED) {
+            $this->lastPaymentMessage = (string) $resolution['failureReason'];
+
+            return null;
+        }
         if ($resolution['state'] === Provisioner::STATE_RESOLVED) {
             $this->setProperty($service, self::PROP_SERVICE, $resolution['serviceType'] . ':' . $resolution['serviceId'], 'ZapX service');
 
@@ -671,7 +801,12 @@ class ZapX extends Server
         $nameKey = in_array($type, ['vserver', 'dedicated'], true) ? 'name' : 'serverName';
         if (!isset($configuration[$nameKey])) {
             $name = trim((string) preg_replace('/[^\p{L}\p{N} ._\-\'"!?#@+()\[\]]/u', '', (string) ($properties['server_name'] ?? '')));
-            $configuration[$nameKey] = mb_substr(strlen($name) >= 2 ? $name : ('Service ' . $service->id), 0, $type === 'teamspeak' ? 64 : 80);
+            if (strlen($name) < 2) {
+                // Default: product name + service id, e.g. "Minecraft 2 GB #42" (what the client sees in the panel).
+                $name = trim((string) preg_replace('/[^\p{L}\p{N} ._\-\'"!?#@+()\[\]]/u', '', (string) ($service->product->name ?? '')));
+                $name = strlen($name) >= 2 ? mb_substr($name, 0, 60) . ' #' . $service->id : 'Service ' . $service->id;
+            }
+            $configuration[$nameKey] = mb_substr($name, 0, $type === 'teamspeak' ? 64 : 80);
         }
         $order['configuration'] = $configuration;
 

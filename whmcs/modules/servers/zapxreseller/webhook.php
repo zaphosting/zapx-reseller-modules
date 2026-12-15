@@ -70,7 +70,8 @@ try {
             break;
 
         case 'service.ready':
-            // TODO(contract): `data.orderId` and `data.reseller.externalServiceId` arrive with reseller phase 2.
+            // data: { orderId, reseller: { customerId, externalServiceId, status } }, the service in `service`.
+            // ZapX assigns the service before it sends the event; resolveOrder stores the link in WHMCS.
             $serviceId = null;
             $externalServiceId = (string) ($data['reseller']['externalServiceId'] ?? '');
             $prefix = Support::idPrefix($server);
@@ -104,9 +105,24 @@ try {
             break;
 
         case 'reseller.balance_low':
+            logActivity(sprintf(
+                'ZapX Reseller: account balance is low (%.2f %s available, threshold %.2f%s). Top up in the ZapX dashboard '
+                . '(Settings > Reseller > Balance), otherwise new orders and renewals fall back to the payment method.',
+                ((int) ($data['availableCreditCents'] ?? 0)) / 100,
+                strtoupper((string) ($data['currency'] ?? '')),
+                ((int) ($data['thresholdCents'] ?? 0)) / 100,
+                !empty($data['autoTopUp']) ? ', automatic top-up is on' : ''
+            ));
+            break;
+
         case 'reseller.tier_changed':
-            // TODO(contract): payload of the reseller account events is not final; logged as received.
-            logActivity('ZapX Reseller: ' . $type . ' ' . json_encode($data));
+            logActivity(sprintf(
+                'ZapX Reseller: volume tier changed from %s %% to %s %% (monthly net revenue %.2f EUR, %s).',
+                (string) ($data['previousTierPercent'] ?? '?'),
+                (string) ($data['tierPercent'] ?? '?'),
+                ((int) ($data['monthlyNetEurCents'] ?? 0)) / 100,
+                !empty($data['qualifies']) ? 'qualified' : 'not qualified, needs 3 end customers with an active service'
+            ));
             break;
     }
 } catch (\Throwable $e) {

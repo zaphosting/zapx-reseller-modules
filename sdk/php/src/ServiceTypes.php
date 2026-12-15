@@ -38,6 +38,14 @@ final class ServiceTypes
         self::DOMAIN => 'domains',
     ];
 
+    /** Page of a service in the white-label panel (`redirectPath` of a login link). Dedicated and domains have none. */
+    private const PANEL_PAGES = [
+        self::GAMESERVER => '/gameservers/',
+        self::VSERVER => '/vservers/',
+        self::TEAMSPEAK => '/teamspeak/',
+        self::DISCORD_BOT => '/discord-bots/',
+    ];
+
     /** Service types with `start`/`stop`/`restart` endpoints. */
     private const POWER = [self::GAMESERVER, self::VSERVER, self::TEAMSPEAK, self::DISCORD_BOT, self::DEDICATED];
 
@@ -60,6 +68,12 @@ final class ServiceTypes
         }
 
         return self::COLLECTIONS[$type];
+    }
+
+    /** Path of the service page in the white-label panel, or null when the type has no panel page. */
+    public static function panelPath(string $type, string $serviceId): ?string
+    {
+        return isset(self::PANEL_PAGES[$type]) ? self::PANEL_PAGES[$type] . rawurlencode($serviceId) : null;
     }
 
     public static function supportsPower(string $type): bool

@@ -61,6 +61,7 @@ function check(bool $condition, string $label): void
 
 $meta = zapxreseller_MetaData();
 check($meta['DisplayName'] === 'ZapX Reseller' && $meta['RequiresServer'] === true, 'MetaData');
+check($meta['ServiceSingleSignOnLabel'] !== false && function_exists('zapxreseller_ServiceSingleSignOn') && function_exists('zapxreseller_AdminSingleSignOn'), 'single sign-on enabled');
 
 $options = array_keys(zapxreseller_ConfigOptions());
 check(count($options) === Support::OPT_WAIT_SECONDS, 'ConfigOptions count matches OPT_WAIT_SECONDS');

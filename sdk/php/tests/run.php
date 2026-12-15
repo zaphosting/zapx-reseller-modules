@@ -165,28 +165,40 @@ $result = (new Provisioner(client($t)))->provision([
 ]);
 check($result['adopted'] === true && $result['serviceId'] === 'vs_1', 'provision adopts existing assignment');
 
-// --- provision: requires_action -> new key ---------------------------------------
+// --- provision: requires_action -> payment_required, order kept ------------------
 $t = new FakeTransport();
 $t->on('GET', '#/reseller/assignments$#', 200, ['assignments' => []])
   ->on('GET', '#/reseller/customers$#', 200, ['customers' => [['id' => 'cust_1', 'name' => 'Jane Doe', 'email' => null]], 'nextCursor' => null])
   ->on('POST', '#/orders$#', 200, ['order' => ['orderId' => 'ord_2', 'status' => 'requires_action']]);
-try {
-    (new Provisioner(client($t)))->provision([
-        'externalCustomerId' => '42', 'customerName' => 'Jane Doe', 'externalServiceId' => '1003',
-        'idempotencyKey' => 'whmcs:1003:1', 'order' => [],
-    ]);
-    check(false, 'requires_action throws');
-} catch (ProvisioningException $e) {
-    check($e->requiresNewIdempotencyKey() && $e->getOrderId() === 'ord_2', 'requires_action -> ProvisioningException with new key');
-}
+$result = (new Provisioner(client($t)))->provision([
+    'externalCustomerId' => '42', 'customerName' => 'Jane Doe', 'externalServiceId' => '1003',
+    'idempotencyKey' => 'whmcs:1003:1', 'order' => [],
+]);
+check($result['state'] === 'payment_required' && $result['orderId'] === 'ord_2' && strpos((string) $result['message'], '3-D Secure') !== false, 'requires_action -> payment_required, order id kept');
 
-// --- resolve fallback via GET /orders when /reseller/orders is missing ------------
+// --- resolve: pending + unpaid order -> payment_required (only with checkPayment) ---
 $t = new FakeTransport();
-$t->on('GET', '#/reseller/orders/ord_3$#', 404, null)
-  ->on('GET', '#/orders/ord_3$#', 200, ['order' => ['id' => 'ord_3', 'status' => 'paid', 'items' => [['resourceType' => 'teamspeak', 'resourceId' => 'ts_1']]]])
+$t->on('GET', '#/reseller/orders/ord_4$#', 200, ['orderId' => 'ord_4', 'status' => 'pending', 'service' => null])
+  ->on('GET', '#/orders/ord_4$#', 200, ['order' => ['id' => 'ord_4', 'status' => 'incomplete', 'items' => []]]);
+$res = (new Provisioner(client($t)))->resolve('ord_4', 'cust_1', '1005', true);
+check($res['state'] === 'payment_required' && count($t->requests) === 2, 'resolve reports unpaid order');
+
+// --- resolve: failed with reason ---------------------------------------------------
+$t = new FakeTransport();
+$t->on('GET', '#/reseller/orders/ord_5$#', 200, ['orderId' => 'ord_5', 'status' => 'failed', 'service' => null, 'failureReason' => 'order_expired']);
+$res = (new Provisioner(client($t)))->resolve('ord_5', 'cust_1', '1006');
+check($res['state'] === 'failed' && strpos((string) $res['failureReason'], 'order_expired') !== false, 'resolve failed with readable reason');
+$t = new FakeTransport();
+$t->on('GET', '#/reseller/orders/ord_6$#', 200, ['orderId' => 'ord_6', 'status' => 'failed', 'service' => ['type' => 'gameserver', 'id' => 'gs_7'], 'failureReason' => 'reseller_external_service_id_taken']);
+$res = (new Provisioner(client($t)))->resolve('ord_6', 'cust_1', '1007');
+check($res['state'] === 'failed' && strpos((string) $res['failureReason'], 'gameserver gs_7') !== false, 'failed order names the unlinked service');
+
+// --- resolve: resolved -> assignment confirmed ---------------------------------------
+$t = new FakeTransport();
+$t->on('GET', '#/reseller/orders/ord_3$#', 200, ['orderId' => 'ord_3', 'status' => 'resolved', 'service' => ['type' => 'teamspeak', 'id' => 'ts_1']])
   ->on('PUT', '#/reseller/assignments/teamspeak/ts_1$#', 200, []);
 $res = (new Provisioner(client($t)))->resolve('ord_3', 'cust_1', '1004');
-check($res['state'] === 'resolved' && $res['serviceId'] === 'ts_1', 'resolve falls back to GET /orders');
+check($res['state'] === 'resolved' && $res['serviceId'] === 'ts_1' && count($t->requests) === 2, 'resolve links resolved order');
 
 // --- suspend = flag + stop (409 on stop ignored) ----------------------------------
 $t = new FakeTransport();
@@ -197,13 +209,39 @@ $suspendBody = json_decode((string) $t->requests[0]['body'], true);
 check($suspendBody === ['suspended' => true, 'reason' => 'unpaid'], 'suspension body');
 check(count($t->requests) === 2, 'suspend stops server, 409 ignored');
 
-// --- plan change body ------------------------------------------------------------
+// --- plan change: plan slug accepted by the preview -------------------------------
 $t = new FakeTransport();
-$t->on('POST', '#/vservers/vs_1/plan-changes$#', 200, ['planChange' => ['id' => 'pc_1', 'status' => 'applied']]);
+$t->on('POST', '#/vservers/vs_1/plan-change-preview$#', 200, ['allowed' => true, 'blockingReasons' => []])
+  ->on('POST', '#/vservers/vs_1/plan-changes$#', 200, ['planChange' => ['changeId' => 'pc_1', 'status' => 'applied']]);
 $pc = (new Provisioner(client($t)))->changePlan('vserver', 'vs_1', 'vps-8gb', 'quarterly');
-$pcBody = json_decode((string) $t->requests[0]['body'], true);
+$pcBody = json_decode((string) $t->requests[1]['body'], true);
+check(count($t->requests) === 2, 'accepted plan slug needs no options lookup');
 check(($pcBody['target']['targetPackageKey'] ?? null) === 'vps-8gb' && ($pcBody['target']['targetBillingIntervalCount'] ?? null) === 90, 'plan change body');
-check($pc['id'] === 'pc_1', 'plan change result unwrapped');
+check($pc['changeId'] === 'pc_1', 'plan change result unwrapped');
+
+// --- plan change: slug refused, name based key accepted ------------------------------
+$t = new FakeTransport();
+$t->on('POST', '#/plan-change-preview$#', 400, null, [], 'operation_failed')
+  ->on('GET', '#/teamspeak-servers/ts_1/plan-change-options$#', 200, ['options' => ['packageTargets' => [['key' => 'middle', 'label' => 'Middle']]]])
+  ->on('GET', '#/products/teamspeak/plans$#', 200, ['catalog' => ['plans' => [['planSlug' => 'ts-30', 'name' => 'Middle']]]])
+  ->on('POST', '#/plan-change-preview$#', 200, ['allowed' => true])
+  ->on('POST', '#/teamspeak-servers/ts_1/plan-changes$#', 200, ['planChange' => ['changeId' => 'pc_2']]);
+(new Provisioner(client($t)))->changePlan('teamspeak', 'ts_1', 'ts-30', null, false, 'teamspeak');
+$pcBody = json_decode((string) end($t->requests)['body'], true);
+check(($pcBody['target']['targetPackageKey'] ?? null) === 'middle' && !isset($pcBody['requestImmediateStart']), 'plan change falls back to the option key');
+
+// --- cancel without rating, login url ----------------------------------------------
+$t = new FakeTransport();
+$t->on('POST', '#/gameservers/gs_9/billing/cancel$#', 200, ['billing' => ['cancellation' => ['pending' => true, 'effectiveAt' => '2027-01-14T00:00:00.000Z']]])
+  ->on('POST', '#/gameservers/gs_9/stop$#', 200, [])
+  ->on('PUT', '#/suspension$#', 200, [])
+  ->on('PUT', '#/reseller/assignments/gameserver/gs_9$#', 200, [])
+  ->on('POST', '#/reseller/customers/cust_1/login-url$#', 201, ['url' => 'https://acme.lanepanel.com/api/reseller-tenant/login-link?token=x', 'expiresAt' => '2026-12-14T12:05:00Z']);
+$term = (new Provisioner(client($t)))->terminate('gameserver', 'gs_9', '1001');
+check($term['endsAt'] === '2027-01-14T00:00:00.000Z' && json_decode((string) $t->requests[0]['body'], true) === ['confirm' => true], 'cancel sends confirm only, end date read');
+$link = client($t)->createCustomerLoginUrl('cust_1', ZapX\Reseller\ServiceTypes::panelPath('gameserver', 'gs_9'), 'de');
+check(strpos($link['url'], 'login-link') !== false && json_decode((string) end($t->requests)['body'], true) === ['redirectPath' => '/gameservers/gs_9', 'locale' => 'de'], 'login url with deep link');
+check(ZapX\Reseller\ServiceTypes::panelPath('dedicated', 'd1') === null && ZapX\Reseller\ServiceTypes::panelPath('teamspeak', 't1') === '/teamspeak/t1', 'panel paths');
 
 // --- webhook verifier -----------------------------------------------------------
 $secret = 'zapx_whsec_test';
@@ -221,6 +259,14 @@ try {
     check(true, 'parse throws on mismatch');
 }
 check(Provisioner::billingCycleSlug('Semi-Annually') === 'semi-annual' && Provisioner::billingCycleSlug('Biennially') === null, 'billing cycle mapping');
+
+// --- service summary (white-label address filter) -------------------------------------
+$sum = ZapX\Reseller\ServiceSummary::fromDetail('gameserver', ['name' => 'MC', 'status' => 'running', 'game' => 'minecraft', 'slots' => 20, 'regionDisplayName' => 'Frankfurt', 'primaryEndpoint' => ['address' => '1.2.3.4', 'port' => 25565]]);
+check($sum['address'] === '1.2.3.4:25565' && $sum['tone'] === 'ok' && $sum['details']['Game'] === 'Minecraft' && $sum['details']['Location'] === 'Frankfurt', 'summary gameserver');
+$sum = ZapX\Reseller\ServiceSummary::fromDetail('discord_bot', ['name' => 'Bot', 'status' => 'stopped', 'primaryEndpoint' => ['address' => 'chill-indigo-1.zap.cloud', 'port' => 1], 'ramMb' => 1024, 'diskMb' => 10240]);
+check($sum['address'] === null && $sum['tone'] === 'off' && $sum['details']['Resources'] === '1 GB RAM, 10 GB storage', 'summary hides provider host names');
+$sum = ZapX\Reseller\ServiceSummary::fromDetail('teamspeak', ['name' => 'TS', 'status' => 'installing', 'port' => 9987, 'defaultDomain' => 'x.zap.cloud', 'customDomain' => 'ts.acme.example']);
+check($sum['address'] === 'ts.acme.example:9987' && $sum['tone'] === 'busy', 'summary teamspeak custom domain');
 
 echo "\n$count checks, $failures failed\n";
 exit($failures > 0 ? 1 : 0);
