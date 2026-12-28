@@ -5,6 +5,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- README: ZapX no longer caps new orders of new reseller accounts; only paused accounts are refused
+  (`403 reseller_ramp_paused`).
+
 ## [1.0.0] - 2026-12-15
 
 First stable release, tested end to end against ZapX production (WHMCS module functions and Paymenter v1.6.1).

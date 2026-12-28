@@ -161,11 +161,9 @@ $event = $verifier->parse(file_get_contents('php://input'), $_SERVER['HTTP_X_ZAP
 - **API rate limit**: 120 requests per minute per token, and per account across all tokens (more tokens do not
   raise it). The SDK waits for `Retry-After` and retries `429` up to three times. Order creation has an additional
   per-account and per-IP order brake.
-- **Ramp-up limits** of new reseller accounts, enforced on order creation: days 0-30 at most 500 EUR of new orders
-  per 30 days and 15 new services per 24 h, days 31-90 2,000 EUR and 50, then open. A dispute or abuse strike holds
-  the stage. Refusals: `403 reseller_ramp_paused`, `409 reseller_ramp_monthly_cap`, `429 reseller_ramp_daily_services`
-  (with `Retry-After`; the SDK does not wait these out, the module shows the error and "Create" can be retried
-  later). `GET /api/v1/reseller` shows the current stage.
+- **No reseller cap on new orders**: there is no limit on order value or number of new services. Only paused accounts
+  (for example after a payment dispute or in case of abuse) are refused with `403 reseller_ramp_paused`; existing
+  services keep running and can be renewed. `GET /api/v1/reseller` shows `limits.stage` as `open` or `paused`.
 - **One open order per `externalServiceId`**: while an order with that id is pending, a second one is refused with
   `409 reseller_external_service_id_taken`. Cancel or finish the first order (ZapX dashboard) before retrying.
 - **End customers**: up to 5,000 per reseller (soft cap, ask support to raise it).
