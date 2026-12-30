@@ -9,6 +9,30 @@ All notable changes to this project are documented here. The format follows
 - README: ZapX no longer caps new orders of new reseller accounts; only paused accounts are refused
   (`403 reseller_ramp_paused`).
 
+## [1.1.0] - 2026-12-30
+
+### Added
+- Bring back an ended service while ZapX keeps its data (7 days): SDK `Client::getResumeOffer()`,
+  `Client::resumeService()`, `ServiceTypes::supportsResume()` and the class `Reactivator`; WHMCS admin button "Resume ZapX
+  Service" (first click shows the price, second click confirms) and the admin field "ZapX Resume"; Paymenter admin page
+  "ZapX resume". Also takes back a cancellation while the paid term still runs, and finds the service again after
+  "Terminate". Needs the token permissions `<type>.billing.renew` and `orders.create`.
+- Optional, off by default: resume an ended service when the billing system unsuspends it (WHMCS "Resume On Unsuspend",
+  Paymenter "Resume ended ZapX term on unsuspend"). Every such resume charges your ZapX account.
+- Game variants (e.g. Paper, Fabric, Oxide): SDK `Client::listGameVariants()`, product settings "Game Variant" (WHMCS) and
+  "Game variant" (Paymenter), choice of the client through a configurable option `game variant` / `game_variant` or the
+  Paymenter checkout dropdown; `import-catalog.php --variant` and `--variants`.
+- `service.reactivated` is logged; `service.suspended` with reason `term_ended` points to the resume button.
+
+### Changed
+- Unsuspending a service whose ZapX term is over reports that instead of success; the server was not coming back.
+- Existing setups need no change: without a variant orders are sent as before, `configuration.gameVariantSlug` keeps
+  working, and the new WHMCS module settings are appended after the existing ones.
+
+### Fixed
+- White label: the client area showed TeamSpeak servers with a provider host name (`<n>.zap-ts3.com:<port>`). It shows IP
+  and port now, looked up in DNS; your own domain stays as it is, and without a DNS answer no address is shown.
+
 ## [1.0.0] - 2026-12-15
 
 First stable release, tested end to end against ZapX production (WHMCS module functions and Paymenter v1.6.1).

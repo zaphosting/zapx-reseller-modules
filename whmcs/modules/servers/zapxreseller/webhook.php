@@ -9,7 +9,7 @@
  *
  * Handled events:
  * - service.ready                    -> link the WHMCS service to the new ZapX service (same as the cron sweep)
- * - service.suspended / .cancelled / .expiring / .crashed, reseller.balance_low, reseller.tier_changed
+ * - service.suspended / .reactivated / .cancelled / .expiring / .crashed, reseller.balance_low, reseller.tier_changed
  *                                    -> WHMCS activity log entry for the admin
  * Every other event is acknowledged and ignored. Deliveries may repeat; handling is idempotent.
  */
@@ -17,6 +17,7 @@
 require_once __DIR__ . '/../../../init.php';
 require_once __DIR__ . '/lib/Support.php';
 
+use ZapX\Reseller\ServiceTypes;
 use ZapX\Reseller\WebhookSignatureException;
 use ZapX\Reseller\WebhookVerifier;
 use ZapXResellerWhmcs\Support;
@@ -91,8 +92,17 @@ try {
             break;
 
         case 'service.suspended':
+            if (($data['reason'] ?? '') === 'term_ended' && ServiceTypes::supportsResume((string) ($serviceRef['type'] ?? ''))) {
+                logActivity('ZapX Reseller: the term of ' . $serviceLabel . ' has ended. ZapX keeps its data for a few days; until '
+                    . 'then "Resume ZapX Service" on the service page brings it back.');
+                break;
+            }
             logActivity('ZapX Reseller: ZAP suspended ' . $serviceLabel . ' (reason ' . ($data['reason'] ?? '?') . '). '
                 . 'Check the payment method / balance of the reseller account.');
+            break;
+
+        case 'service.reactivated':
+            logActivity('ZapX Reseller: ' . $serviceLabel . ' is active again (reason ' . ($data['reason'] ?? '?') . ')');
             break;
 
         case 'service.cancelled':

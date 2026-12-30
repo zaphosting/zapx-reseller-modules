@@ -23,11 +23,17 @@ final class Provisioner
     /** The order exists, but its payment waits for a confirmation (3-D Secure) or failed and can be retried in ZapX. */
     public const STATE_PAYMENT_REQUIRED = 'payment_required';
 
+    /** `externalServiceId` suffix of a terminated service, followed by the unix time (see {@see Reactivator}). */
+    public const TERMINATED_MARK = ':terminated:';
+
     /**
      * `status` values of `GET /orders/{id}` that mean "payment not confirmed yet" (`processing` = the checkout waits
      * for the payment, e.g. a 3-D Secure challenge; a paid order moves on to `provisioning` / `active`).
      */
     private const UNPAID_ORDER_STATUSES = ['processing', 'awaiting_payment', 'incomplete', 'requires_action', 'requires_payment_method', 'payment_failed', 'unpaid', 'open'];
+
+    /** `configuration` keys that already decide what runs on a gameserver. */
+    private const VARIANT_CONFIGURATION_KEYS = ['gameVariantSlug', 'gameVariantId', 'serverTypeId', 'modpackId', 'modpackVersionId'];
 
     private Client $client;
 
@@ -354,7 +360,7 @@ final class Provisioner
         try {
             $this->client->setSuspension($serviceType, $serviceId, true, 'Terminated in billing system');
             $this->client->setAssignment($serviceType, $serviceId, [
-                'externalServiceId' => substr($externalServiceId . ':terminated:' . time(), 0, 191),
+                'externalServiceId' => substr($externalServiceId . self::TERMINATED_MARK . time(), 0, 191),
             ]);
         } catch (ApiException $e) {
             // The service may already be gone (term ended earlier): nothing left to flag.
@@ -475,6 +481,47 @@ final class Provisioner
                 throw $e;
             }
         }
+    }
+
+    /**
+     * Adds the game variant (`variants[].gameVariantSlug` of `GET /games`) to an order body.
+     *
+     * `$choice` is what was picked for this one service and always wins. `$default` is the product setting; it steps back
+     * when `configuration` already picks a variant or modpack (the way 1.0.0 did it: `configuration.gameVariantSlug`).
+     *
+     * @param array<string, mixed> $order
+     * @return array<string, mixed>
+     */
+    public static function withGameVariant(array $order, string $choice, string $default = ''): array
+    {
+        $configuration = is_array($order['configuration'] ?? null) ? $order['configuration'] : [];
+        if ($choice !== '') {
+            // ZapX refuses two variants in one order.
+            unset($configuration['gameVariantSlug'], $configuration['gameVariantId'], $configuration['serverTypeId']);
+            if (isset($order['configuration'])) {
+                $order['configuration'] = $configuration;
+            }
+            $order['gameVariantSlug'] = $choice;
+        } elseif ($default !== '' && array_intersect_key($configuration, array_flip(self::VARIANT_CONFIGURATION_KEYS)) === []) {
+            $order['gameVariantSlug'] = $default;
+        }
+
+        return $order;
+    }
+
+    /** Label of a variant for a dropdown, e.g. `Valheim Plus (from 3 GB RAM)`. @param array<string, mixed> $variant */
+    public static function gameVariantLabel(array $variant): string
+    {
+        $label = (string) ($variant['name'] ?? $variant['gameVariantSlug'] ?? '');
+        $needs = [];
+        if (!empty($variant['minRamMb'])) {
+            $needs[] = round($variant['minRamMb'] / 1024, 1) . ' GB RAM';
+        }
+        if (!empty($variant['minDiskMb'])) {
+            $needs[] = round($variant['minDiskMb'] / 1024, 1) . ' GB storage';
+        }
+
+        return $label . ($needs !== [] ? ' (from ' . implode(', ', $needs) . ')' : '');
     }
 
     /**

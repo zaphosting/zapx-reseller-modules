@@ -33,4 +33,20 @@ $link = $client->createCustomerLoginUrl($result['customerId'], \ZapX\Reseller\Se
 header('Location: ' . $link['url']);
 ```
 
+Bring back an ended service (new term, **charged to your ZapX account at once**) or take back a pending cancellation:
+
+```php
+use ZapX\Reseller\Reactivator;
+
+$reactivator = new Reactivator($client);
+$status = $reactivator->status('gameserver', $serviceId);   // read only: state, priceCents, message, ...
+if ($status['state'] === Reactivator::STATE_RESUMABLE && adminConfirmed($status['message'])) {
+    // The confirmed price is sent along; another price is refused and nothing is charged.
+    $result = $reactivator->reactivate('gameserver', $serviceId, '1001', $status['priceCents']);
+    // "activated", or "payment_required": pay on $result['paymentUrl'] (never show it to your customer), then call again
+}
+```
+
+Game variants: `$client->listGameVariants('rust')`, then send `gameVariantSlug` next to `gameSlug` in the order.
+
 Tests (no network): `php tests/run.php`. See the repository README for the lifecycle mapping and limits.

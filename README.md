@@ -11,7 +11,7 @@ system.
 | [`sdk/php/`](sdk/php) | Dependency-free PHP 8.1+ client (`ZapX\Reseller\`), used by both modules, usable on its own |
 | [`docker/`](docker) | Local Paymenter test setup and notes for WHMCS |
 
-> Status: **1.0.0.** Built against the live ZapX reseller API (phases 1-3: reseller mode, end customers,
+> Status: **1.1.0.** Built against the live ZapX reseller API (phases 1-3: reseller mode, end customers,
 > order-time assignment, volume tiers, balance, white-label panel). The whole lifecycle was tested end to end against
 > ZapX production, see [Tested](#tested).
 
@@ -46,6 +46,7 @@ system.
   | Reseller account, end customers, assignments | `reseller.view`, `reseller.manage` (account-wide; a token limited to single services does not satisfy them) |
   | Catalog and orders | `orders.view`, `orders.create` |
   | Status, power, plan changes, cancellation | per product type you sell: `<type>.view`, `<type>.start` / `.stop` / `.restart` (gameserver, discord_bot) or `<type>.power.start` / `.power.stop` / `.power.restart` (vserver, teamspeak, dedicated), `<type>.plan_change`, `<type>.billing.cancel`, `<type>.billing.renew` |
+  | Bringing back an ended or cancelled service | `<type>.billing.renew` **and** `orders.create` (a new term is charged at once) |
   | Webhooks (optional, to manage them by API) | `webhooks.view`, `webhooks.manage` |
 
   Example for gameservers: `gameserver.view gameserver.start gameserver.stop gameserver.restart
@@ -71,9 +72,12 @@ which you can enter in full.
    *Product Type*, *Product Slug*, *Plan Slug*, *Region* and *Game* (dropdowns are loaded from the ZapX catalog).
    - *ZapX Billing Cycle* "Match" maps WHMCS Monthly / Quarterly / Semi-Annually / Annually; other cycles need a
      fixed ZapX cycle.
+   - *Game Variant* is what gets installed for games with a choice, e.g. Paper, Fabric or Forge for Minecraft or Oxide
+     for Rust. Empty = the standard variant of the game. See [Game variants](#game-variants).
+   - *Resume On Unsuspend* is off by default, see [Bringing back an ended service](#bringing-back-an-ended-service).
    - *Configuration JSON* is sent as `configuration` (vServers need e.g. `{"templateId": "..."}`).
    - Per service overrides: configurable options or custom fields named `plan`, `region`, `game`,
-     `server name`, or `configuration.<key>` (e.g. `configuration.templateId|Operating System`).
+     `game variant`, `server name`, or `configuration.<key>` (e.g. `configuration.templateId|Operating System`).
    - *Request Immediate Start* sends `requestImmediateStart: true`, the express early-start request that ZapX
      requires for paid, withdrawable API orders (given by your reseller account, not by your end customer).
 4. Optional: generate products from the catalog (dry run first):
@@ -82,9 +86,10 @@ which you can enter in full.
    php modules/servers/zapxreseller/bin/import-catalog.php --server=1 --product=<slug> --markup=30
    php modules/servers/zapxreseller/bin/import-catalog.php --server=1 --product=<slug> --markup=30 --group=2 --apply
    ```
+   `--game=<gameSlug>` and `--variant=<gameVariantSlug>` preset the game, `--variants=<gameSlug>` lists its variants.
    Products are created hidden, priced at the ZapX monthly price plus markup. Review them before going live.
 5. The module adds admin-only custom fields per product on first use: `ZapX Order ID`, `ZapX Service`,
-   `ZapX Customer ID`, `ZapX Order Generation`. Do not edit them by hand.
+   `ZapX Customer ID`, `ZapX Order Generation`, `ZapX Resume Confirmation`. Do not edit them by hand.
 6. `hooks.php` is loaded automatically: the WHMCS cron (`AfterCronJob`) links pending orders, `ClientEdit` keeps
    end-customer name and e-mail in sync.
 7. Single sign-on: the client area shows **Open Control Panel** (WHMCS `ServiceSingleSignOn`), the admin service page
@@ -98,8 +103,9 @@ Module calls are logged in *Utilities > Logs > Module Log* (the API token and we
 1. Copy `paymenter/extensions/Servers/ZapX` to `<paymenter>/extensions/Servers/ZapX` (SDK bundled in `lib/zapx-sdk`).
 2. Admin: *Servers > New*, extension **ZapX Reseller**: API base URL, API token, webhook secret, optional ID prefix
    (use a new one after reinstalling Paymenter). Saving runs the connection test.
-3. Products: assign the ZapX server and pick product type, ZapX product, plan, billing cycle, region and game.
-   Configurable options override per service via their environment variable: `plan`, `region`, `game`,
+3. Products: assign the ZapX server and pick product type, ZapX product, plan, billing cycle, region, game
+   and [game variant](#game-variants). *Client chooses the game variant* shows the variants as a dropdown at checkout.
+   Configurable options override per service via their environment variable: `plan`, `region`, `game`, `game_variant`,
    `server_name`, `configuration.<key>`.
 4. Make sure Paymenter's scheduler runs (`* * * * * php artisan schedule:run`), it drives the pending-order
    sweep (every 5 minutes) next to the webhook.
@@ -108,6 +114,55 @@ Module calls are logged in *Utilities > Logs > Module Log* (the API token and we
    as a notification on the service page. Below the actions, the service page shows a server card (status, address
    with copy button, game, slots, location), loaded live from ZapX.
 
+6. *Extensions > ZapX resume* in the admin area (Paymenter 1.3 or later, permission to update services) brings back ended
+   services, see [Bringing back an ended service](#bringing-back-an-ended-service).
+
+## Game variants
+
+Some games can be ordered in several variants (`variants[]` of `GET /api/v1/games`), e.g. Minecraft with Paper, Fabric or
+Forge, or Rust with Vanilla, Oxide or Carbon. Without a choice ZapX sets up the standard variant, as before.
+
+| | Fixed per product | Chosen by the client |
+|---|---|---|
+| WHMCS | module setting *Game Variant* | configurable option (dropdown) named `game variant\|Server type` with values like `rust-oxide\|Oxide`. `import-catalog.php --server=1 --variants=<gameSlug>` prints them ready to paste. |
+| Paymenter | product setting *Game variant* | product setting *Client chooses the game variant*, or a configurable option with the environment variable `game_variant` |
+
+The choice of the client wins over the product setting. A configurable option `configuration.gameVariantSlug` from 1.0.0
+keeps working and also wins over the product setting. If a configurable option changes the *game*, the variant of the
+product is not sent, because it belongs to another game. "from 4 GB RAM" in a dropdown is the minimum of that variant;
+ZapX does not refuse a smaller plan. The variant is picked at order time, a package change does not alter it.
+
+## Bringing back an ended service
+
+When the ZapX term of a cancelled service is over (for example after "Terminate"), ZapX keeps its data for 7 days. Until
+then the service can come back unchanged, with the same address and data:
+
+- **WHMCS**: the admin service page shows *ZapX Resume* with price and deadline. The button **Resume ZapX Service** shows
+  the price on the first click; a second click after a few seconds and within 10 minutes confirms it.
+- **Paymenter**: *Extensions > ZapX resume*, action **Resume**. The dialog shows the price before you confirm.
+  Paymenter sets a service to Active as soon as its invoice is paid, even if the unsuspend failed; look there as well.
+
+What happens depends on the service:
+
+| State | Resume does | Cost now |
+|---|---|---|
+| Term over, data still there | starts a new term and links the service again | one full term, **charged to your ZapX account at once** (balance first, then payment method) |
+| Ended by an immediate cancellation in the last 24 hours | continues the paid term | nothing, renews at the end of the term |
+| Terminated, but the paid term still runs | takes the cancellation back | nothing, renews at the end of the term |
+
+- The module always sends the price you confirmed. If it changed in between, ZapX charges nothing and you confirm again.
+- If the payment needs 3-D Secure or fails, nothing is linked yet. Pay the open invoice (the link is shown to you only,
+  never to your client) and resume again. Repeating a resume never starts a second term.
+- Resuming does not touch invoices, status or due date in your billing system: set a terminated service to Active there.
+  A service that is suspended in the billing system stays suspended until you unsuspend it.
+- Dedicated servers cannot be resumed after the end of their term, only a pending cancellation can be taken back. ZapX allows 10 attempts per hour and account.
+
+**Unsuspend never starts a new term on its own.** For a service whose ZapX term is over, it now reports that instead of
+claiming success. If you want a paid overdue invoice to bring such a service back automatically, switch on *Resume On
+Unsuspend* (WHMCS) or *Resume ended ZapX term on unsuspend* (Paymenter) in the product. The option is off by default,
+because **every unsuspend of an ended service then charges your ZapX account**. It only acts when the new ZapX term is as
+long as the billing cycle of the service and can be paid.
+
 ## Lifecycle mapping
 
 | Billing system action | ZapX API calls |
@@ -115,7 +170,8 @@ Module calls are logged in *Utilities > Logs > Module Log* (the API token and we
 | Create (WHMCS CreateAccount, Paymenter createServer) | `GET /reseller/assignments?externalServiceId=` (adopt a service a lost answer already bought) -> `GET/POST/PATCH /reseller/customers` (ensure end customer) -> `POST /orders` with `reseller: {customerId, externalServiceId}` and `Idempotency-Key: whmcs:<serviceid>:<generation>` -> poll `GET /reseller/orders/{orderId}` up to *Wait Seconds* -> `PUT /reseller/assignments/{type}/{id}` |
 | Pending order finished | webhook `service.ready` or periodic sweep -> `GET /reseller/orders/{orderId}` -> store the ZapX service |
 | Suspend | `PUT /reseller/assignments/{type}/{id}/suspension` `{suspended: true, reason}` + `POST /<type>/{id}/stop` (configurable). ZAP keeps billing the reseller. |
-| Unsuspend | `PUT .../suspension` `{suspended: false}` + `POST /<type>/{id}/start` |
+| Unsuspend | `GET /<type>/{id}/billing/resume` (has the term ended?) -> `PUT .../suspension` `{suspended: false}` + `POST /<type>/{id}/start` |
+| Resume (admin only) | `GET /<type>/{id}/billing/resume` (price) -> after confirmation `POST` on the same path `{confirm: true, expectedPriceCents}`, or `POST /<type>/{id}/billing/revoke-cancellation` while the term still runs -> `PUT /reseller/assignments/{type}/{id}` + `.../suspension` `{suspended: false}` + `start` |
 | Terminate | `POST /<type>/{id}/billing/cancel` `{confirm: true}` (cancel **at the end of the ZapX term**, nothing is deleted or refunded immediately) + `stop` + suspension flag + `externalServiceId` renamed to `<id>:terminated:<time>`; the billing service is unlinked and gets a new idempotency generation |
 | Change package (upgrade/downgrade) | `GET /<type>/{id}/plan-change-options` + `POST /<type>/{id}/plan-change-preview` (finds the accepted package key: the plan slug, or the option key with the plan's name) -> `POST /<type>/{id}/plan-changes` `{target: {pricingMode: "package", targetPackageKey, targetBillingIntervalCount}, requestImmediateStart}`; upgrades are charged to the reseller immediately |
 | Client area | `GET /<type>/{id}` (server card: name, status, address, details) + power buttons `POST /<type>/{id}/start|stop|restart` |
@@ -144,7 +200,7 @@ Create a webhook in the ZapX dashboard (*API access > Webhooks*) and subscribe a
 
 Deliveries are verified (`X-ZapX-Webhook-Signature: t=<unix>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">`, 5 minute
 replay window). Handled events: `service.ready` (link the service; `data.orderId`, `data.reseller.externalServiceId`),
-`service.suspended`, `service.cancelled`, `service.expiring`, `service.crashed`, `reseller.balance_low` (available
+`service.suspended`, `service.reactivated`, `service.cancelled`, `service.expiring`, `service.crashed`, `reseller.balance_low` (available
 balance, threshold), `reseller.tier_changed` (old and new tier percentage) - logged for the admin (WHMCS activity log,
 Paymenter application log). Deliveries may repeat; handling is idempotent. The webhook is optional: without it the
 cron / scheduler sweep links new services within about 5 minutes.
@@ -193,6 +249,7 @@ Errors throw `ZapX\Reseller\ApiException` (`getStatus()`, `getErrorCode()`, `get
 
 - Terminate cancels at the end of the ZapX term (no immediate deletion via the API); the server is stopped, flagged
   and unlinked right away.
+- A game variant cannot be changed by the module after the order.
 - Discord bot orders send no `service.ready` webhook today; they are linked by the cron / scheduler sweep (about 5-7
   minutes after the order).
 - The white-label panel covers gameservers, vServers, TeamSpeak and Discord bots; dedicated servers and domains have no
@@ -217,6 +274,10 @@ Errors throw `ZapX\Reseller\ApiException` (`getStatus()`, `getErrorCode()`, `get
 | Change package | `ts-10` -> `ts-30` | `dbot-1gb` -> `dbot-2gb` |
 | Open control panel | one-time link | button -> server page in the white-label panel |
 | Terminate | cancelled at term end, unlinked | cancelled at term end, unlinked |
+
+New in 1.1.0 (December 2026): the WHMCS module functions were tested against ZapX production (order with a game variant,
+take back a cancellation, resume an ended service including the charge, unsuspend with and without the automatic resume).
+The Paymenter extension was tested in Paymenter v1.6.1 and v1.2.11 against a simulated ZapX API.
 
 ## Development
 
