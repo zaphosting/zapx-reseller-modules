@@ -3,6 +3,12 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- README: ZapX no longer caps new orders of new reseller accounts; only paused accounts are refused
+  (`403 reseller_ramp_paused`).
+
 ## [1.1.0] - 2026-12-30
 
 ### Added
