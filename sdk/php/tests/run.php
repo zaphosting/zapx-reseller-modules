@@ -268,6 +268,31 @@ $sum = ZapX\Reseller\ServiceSummary::fromDetail('discord_bot', ['name' => 'Bot',
 check($sum['address'] === null && $sum['tone'] === 'off' && $sum['details']['Resources'] === '1 GB RAM, 10 GB storage', 'summary hides provider host names');
 $sum = ZapX\Reseller\ServiceSummary::fromDetail('teamspeak', ['name' => 'TS', 'status' => 'installing', 'port' => 9987, 'defaultDomain' => 'x.zap.cloud', 'customDomain' => 'ts.acme.example']);
 check($sum['address'] === 'ts.acme.example:9987' && $sum['tone'] === 'busy', 'summary teamspeak custom domain');
+$dnsCalls = [];
+$dns = function (string $host, int $type) use (&$dnsCalls) {
+    $dnsCalls[] = $host;
+    $zone = [
+        '_ts3._udp.clan.zap-ts3.com' => [['target' => 'node.zap-ts3.com', 'port' => 11202]],
+        'node.zap-ts3.com' => [['ip' => '8.8.4.4']],
+        '603.zap-ts3.com' => [['ip' => '8.8.8.8']],
+        'clan.zap-ts3.com' => [['ip' => '127.0.0.1']],
+        'wildcard.zap.cloud' => [['ip' => '127.0.0.1']],
+    ];
+    if ($host === '_ts3._udp.broken.zap-ts3.com') {
+        throw new RuntimeException('dns_get_record(): A temporary server error occurred.');
+    }
+
+    return $zone[$host] ?? false;
+};
+$tsAddress = fn (string $host, ?int $port = 11202): ?string => ZapX\Reseller\ServiceSummary::fromDetail('teamspeak', ['status' => 'running', 'port' => $port, 'customDomain' => $host], $dns)['address'];
+check($tsAddress('clan.zap-ts3.com') === '8.8.4.4:11202', 'summary teamspeak: provider host becomes ip:port through the SRV record');
+check($tsAddress('clan.zap-ts3.com', null) === '8.8.4.4:11202', 'summary teamspeak: port of the SRV record when the API has none');
+check($tsAddress('603.zap-ts3.com') === '8.8.8.8:11202', 'summary teamspeak: A record without SRV record');
+check($tsAddress('603.zap-ts3.com', null) === null, 'summary teamspeak: no address without a port');
+check($tsAddress('wildcard.zap.cloud') === null, 'summary teamspeak: loopback wildcard is not an address');
+check($tsAddress('broken.zap-ts3.com') === null && $tsAddress('gone.zap-ts3.com') === null, 'summary teamspeak: failed lookup hides the host name');
+$dnsCalls = [];
+check($tsAddress('ts.acme.example') === 'ts.acme.example:11202' && $dnsCalls === [], 'summary teamspeak: own domain stays, no lookup');
 
 // --- resume after the end of the term --------------------------------------------------
 /** @param array<string, mixed> $extra */

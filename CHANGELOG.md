@@ -23,6 +23,10 @@ All notable changes to this project are documented here. The format follows
 - Existing setups need no change: without a variant orders are sent as before, `configuration.gameVariantSlug` keeps
   working, and the new WHMCS module settings are appended after the existing ones.
 
+### Fixed
+- White label: the client area showed TeamSpeak servers with a provider host name (`<n>.zap-ts3.com:<port>`). It shows IP
+  and port now, looked up in DNS; your own domain stays as it is, and without a DNS answer no address is shown.
+
 ## [1.0.0] - 2026-12-15
 
 First stable release, tested end to end against ZapX production (WHMCS module functions and Paymenter v1.6.1).

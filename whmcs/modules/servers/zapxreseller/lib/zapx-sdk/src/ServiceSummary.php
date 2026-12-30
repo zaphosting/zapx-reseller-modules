@@ -9,7 +9,8 @@ namespace ZapX\Reseller;
  * system shows its client: name, status, connection address, product details and location.
  *
  * White-label: host names of ZAP-Hosting (e.g. `*.zap.cloud`) are never returned as address, only IPs and the
- * reseller's own custom domains.
+ * reseller's own custom domains. The API names TeamSpeak servers by host name only, so a provider host name there is
+ * looked up in DNS and returned as IP and port.
  */
 final class ServiceSummary
 {
@@ -25,9 +26,11 @@ final class ServiceSummary
 
     /**
      * @param array<string, mixed> $detail answer of {@see Client::getService()}
+     * @param null|callable(string, int): (null|array<int, array<string, mixed>>|false) $dns DNS lookup with the
+     *        signature of `dns_get_record()` (default), called for TeamSpeak servers on a provider host name only
      * @return array{name: string, status: string, statusLabel: string, tone: string, address: ?string, details: array<string, string>}
      */
-    public static function fromDetail(string $serviceType, array $detail): array
+    public static function fromDetail(string $serviceType, array $detail, ?callable $dns = null): array
     {
         $status = strtolower((string) ($detail['status'] ?? ''));
         $details = [];
@@ -51,8 +54,11 @@ final class ServiceSummary
                 break;
             case ServiceTypes::TEAMSPEAK:
                 $host = (string) ($detail['customDomain'] ?? '');
-                if ($host !== '' && !self::isProviderHost($host)) {
-                    $address = $host . (!empty($detail['port']) ? ':' . (int) $detail['port'] : '');
+                $port = (int) ($detail['port'] ?? 0);
+                if ($host !== '' && self::isProviderHost($host)) {
+                    $address = self::teamspeakIpEndpoint($host, $port, $dns);
+                } elseif ($host !== '') {
+                    $address = $host . ($port > 0 ? ':' . $port : '');
                 }
                 if (!empty($detail['slots'])) {
                     self::put($details, 'Slots', (string) $detail['slots']);
@@ -103,7 +109,53 @@ final class ServiceSummary
     /** Host names that would reveal the provider behind a white-label service. */
     public static function isProviderHost(string $host): bool
     {
-        return (bool) preg_match('/(^|\.)(zap\.cloud|zap-hosting\.com|zap-srv\.com|zap-srv2\.com|zapx\.\w+)$/i', rtrim(strtolower($host), '.'));
+        return (bool) preg_match('/(^|\.)(zap\.cloud|zap-ts3\.com|zap-hosting\.com|zap-srv\.com|zap-srv2\.com|zapx\.\w+)$/i', rtrim(strtolower($host), '.'));
+    }
+
+    /**
+     * `ip:port` behind a TeamSpeak host name, null when DNS does not tell. Asks for the SRV record first, like a TeamSpeak
+     * client does: names picked in the panel have no usable A record (a wildcard answers with 127.0.0.1).
+     */
+    private static function teamspeakIpEndpoint(string $host, int $port, ?callable $dns): ?string
+    {
+        $host = rtrim($host, '.');
+        $srv = self::dnsRecords('_ts3._udp.' . $host, DNS_SRV, $dns)[0] ?? [];
+        $target = rtrim((string) ($srv['target'] ?? ''), '.');
+        $ip = $target !== '' ? self::publicIp($target, $dns) : null;
+        if ($ip !== null) {
+            $port = $port > 0 ? $port : (int) ($srv['port'] ?? 0);
+        } else {
+            $ip = self::publicIp($host, $dns);
+        }
+
+        return $ip !== null && $port > 0 ? $ip . ':' . $port : null;
+    }
+
+    private static function publicIp(string $host, ?callable $dns): ?string
+    {
+        $candidates = self::isIp($host) ? [$host] : array_column(self::dnsRecords($host, DNS_A, $dns), 'ip');
+        foreach ($candidates as $ip) {
+            if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 | FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false) {
+                return (string) $ip;
+            }
+        }
+
+        return null;
+    }
+
+    /** @return array<int, array<string, mixed>> empty when the lookup fails, the page must still load */
+    private static function dnsRecords(string $host, int $type, ?callable $dns): array
+    {
+        if ($dns === null && !function_exists('dns_get_record')) {
+            return [];
+        }
+        try {
+            $records = $dns !== null ? $dns($host, $type) : @dns_get_record($host, $type);
+        } catch (\Throwable $e) {
+            return [];
+        }
+
+        return is_array($records) ? array_values($records) : [];
     }
 
     /** @param mixed $endpoint */
