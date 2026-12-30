@@ -21,6 +21,8 @@ cancellations follow your invoices automatically.
 - "Open control panel": your client signs in to the white-label panel with your brand and domain, straight on the
   server page
 - Start, stop and restart in the client area
+- Game variants such as Paper, Fabric or Oxide, fixed per product or chosen by the client at checkout
+- Bring back a terminated service while its data is still kept, with the price shown before you confirm
 - Idempotent orders (never buys twice), webhook plus scheduled sweep for servers that take longer
 - Volume discounts up to 40 % on your ZapX costs
 

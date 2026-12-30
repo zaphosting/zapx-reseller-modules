@@ -106,6 +106,7 @@ $params = [
     'configoption9' => 'on',
     'configoption10' => 'on',
     'configoption11' => '20',
+    'configoption12' => $spec['gameVariantSlug'] ?? '',
     'configoptions' => [],
     'customfields' => [],
     'clientsdetails' => ['firstname' => 'Erika', 'lastname' => 'Endkunde', 'companyname' => '', 'email' => 'zapx-e2e+whmcs-client@zap-hosting.com', 'language' => 'german'],
@@ -188,6 +189,18 @@ if (!getenv('ZAPX_E2E_SKIP_TERMINATE')) {
     $assignment = $client->getAssignment($type, $id);
     step('cancelled at term end, unlinked', [$billing['cancellation'] ?? null, $assignment['externalServiceId'], $model->serviceProperties->values],
         !empty($billing['cancellation']['pending']) && strpos((string) $assignment['externalServiceId'], ':terminated:') !== false && Support::linkedService($params) === null);
+
+    // Bring it back while the paid term still runs (free: takes the cancellation back), then terminate it for good.
+    $terminated = array_replace($params, ['status' => 'Terminated']);
+    $r = zapxreseller_resumeService($terminated);
+    step('Resume, first click', $r, strpos($r, 'Not done yet') === 0 && Support::linkedService($params) === null);
+    sleep(Support::RESUME_CONFIRMATION_MIN_AGE + 1);
+    $r = zapxreseller_resumeService($terminated);
+    $billing = $client->getBilling($type, $id);
+    $billing = $billing['billing'] ?? $billing;
+    step('Resume, second click', [$r, Support::linkedService($params)], $r === 'success' && Support::linkedService($params) === [$type, $id] && empty($billing['cancellation']['pending']));
+    $r = zapxreseller_TerminateAccount($params);
+    step('TerminateAccount again', $r, $r === 'success');
 }
 
 echo "\nservice $type $id, " . ($failures === 0 ? 'all steps passed' : "$failures failed") . "\n";

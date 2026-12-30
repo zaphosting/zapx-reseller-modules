@@ -27,6 +27,8 @@ own domain. They never see ZAP-Hosting.
 - Single sign-on: "Open Control Panel" logs your client straight into their server in your white-label panel
 - Suspend, unsuspend, terminate and upgrade/downgrade straight from WHMCS
 - Start, stop and restart buttons in the client area
+- Game variants such as Paper, Fabric or Oxide, fixed per product or chosen by the client
+- Bring back a terminated service while its data is still kept, with the price shown before you confirm
 - Products generated from the ZapX catalog with your markup (CLI importer)
 - Safe ordering: idempotent orders, a retried or double-clicked "Create" never buys twice
 - Webhooks: services link themselves as soon as they are ready, low balance and tier changes show up in the

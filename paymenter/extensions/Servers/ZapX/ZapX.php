@@ -7,16 +7,19 @@ require_once __DIR__ . '/lib/zapx-sdk/autoload.php';
 use App\Attributes\ExtensionMeta;
 use App\Classes\Extension\Server;
 use App\Helpers\ExtensionHelper;
+use App\Models\Product;
 use App\Models\Server as ServerModel;
 use App\Models\Service;
 use Exception;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Route;
 use ZapX\Reseller\ApiException;
 use ZapX\Reseller\Client;
 use ZapX\Reseller\Provisioner;
 use ZapX\Reseller\ProvisioningException;
+use ZapX\Reseller\Reactivator;
 use ZapX\Reseller\ServiceSummary;
 use ZapX\Reseller\ServiceTypes;
 use ZapX\Reseller\WebhookSignatureException;
@@ -34,7 +37,7 @@ use ZapX\Reseller\WebhookVerifier;
 #[ExtensionMeta(
     name: 'ZapX Reseller',
     description: 'Resell ZapX gameservers, vServers, TeamSpeak servers and Discord bots under your brand.',
-    version: '1.0.0',
+    version: '1.1.0',
     author: 'ZAP-Hosting GmbH',
     url: 'https://github.com/zaphosting/zapx-reseller-modules',
 )]
@@ -190,8 +193,12 @@ class ZapX extends Server
 
         if ($type === 'gameserver') {
             $games = ['' => '(none)'];
+            $variants = ['' => '(standard variant of the game)'];
             foreach ($client->listGames() as $game) {
                 $games[(string) $game['gameSlug']] = (string) ($game['name'] ?? $game['gameSlug']);
+                if (($values['game_slug'] ?? '') === $game['gameSlug']) {
+                    $variants += self::variantOptions((array) ($game['variants'] ?? []));
+                }
             }
             asort($games);
             $fields[] = [
@@ -200,6 +207,23 @@ class ZapX extends Server
                 'label' => 'Game',
                 'options' => $games,
                 'description' => 'A configurable option with environment variable "game" overrides it.',
+                'live' => true,
+            ];
+            $fields[] = [
+                'name' => 'game_variant_slug',
+                'type' => 'select',
+                'label' => 'Game variant',
+                'options' => $variants,
+                'description' => count($variants) > 1
+                    ? 'What is installed, e.g. Paper or Fabric. A configurable option with environment variable "game_variant" overrides it.'
+                    : 'Pick a game first; games without variants have nothing to choose here.',
+            ];
+            $fields[] = [
+                'name' => 'game_variant_choice',
+                'type' => 'checkbox',
+                'label' => 'Client chooses the game variant',
+                'description' => 'Show the variants of the game as a dropdown at checkout (preselected: the variant above).',
+                'default' => false,
             ];
         }
 
@@ -224,6 +248,13 @@ class ZapX extends Server
                 'default' => true,
             ],
             [
+                'name' => 'resume_on_unsuspend',
+                'type' => 'checkbox',
+                'label' => 'Resume ended ZapX term on unsuspend',
+                'description' => 'Off by default. When Paymenter unsuspends a service (e.g. its overdue invoice was paid) whose ZapX term has ended, start a new ZapX term automatically. This charges your ZapX account at once.',
+                'default' => false,
+            ],
+            [
                 'name' => 'panel_button',
                 'type' => 'checkbox',
                 'label' => 'Control panel button',
@@ -231,6 +262,69 @@ class ZapX extends Server
                 'default' => true,
             ],
         ]);
+    }
+
+    /**
+     * Checkout fields of the client: the game variant, when the product lets the client choose. Not combined with a
+     * configurable option "game", because the variants belong to one game.
+     */
+    public function getCheckoutConfig(Product $product, $values = [], $settings = []): array
+    {
+        $gameSlug = (string) ($settings['game_slug'] ?? '');
+        if (($settings['product_type'] ?? 'gameserver') !== 'gameserver' || $gameSlug === ''
+            || !$this->flag($settings, 'game_variant_choice', false)
+            || $product->configOptions->contains('env_variable', 'game')) {
+            return [];
+        }
+        $options = self::variantOptions($this->cachedVariants($gameSlug));
+        if ($options === []) {
+            return [];
+        }
+        $default = (string) ($settings['game_variant_slug'] ?? '');
+
+        return [[
+            'name' => 'game_variant',
+            'type' => 'select',
+            'label' => 'Server type',
+            'options' => $options,
+            'default' => isset($options[$default]) ? $default : array_key_first($options),
+            'required' => true,
+        ]];
+    }
+
+    /**
+     * Read with every checkout page: cached for 10 minutes, one short attempt when the cache is empty. While ZapX does
+     * not answer, the last known list stays in use, so the shop never waits and a choice already made is not lost.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    private function cachedVariants(string $gameSlug): array
+    {
+        $key = 'zapx-reseller-variants:' . md5((string) $this->config('host') . '|' . $gameSlug);
+        $variants = Cache::get($key);
+        if (!is_array($variants)) {
+            try {
+                $variants = $this->client(['timeout' => 5, 'connectTimeout' => 3, 'maxRetries' => 0])->listGameVariants($gameSlug);
+                Cache::put($key, $variants, 600);
+                Cache::forever($key . ':last', $variants);
+            } catch (ApiException $e) {
+                $variants = Cache::get($key . ':last', []);
+                Cache::put($key, $variants, 60);
+            }
+        }
+
+        return $variants;
+    }
+
+    /** @param array<int, array<string, mixed>> $variants @return array<string, string> */
+    private static function variantOptions(array $variants): array
+    {
+        $options = [];
+        foreach ($variants as $variant) {
+            $options[(string) $variant['gameVariantSlug']] = Provisioner::gameVariantLabel($variant);
+        }
+
+        return $options;
     }
 
     public function testConfig(): bool|string
@@ -318,9 +412,112 @@ class ZapX extends Server
     public function unsuspendServer(Service $service, $settings, $properties)
     {
         [$type, $id] = $this->requireLinkedService($service);
+        $ended = $this->endedStatus($type, $id);
+        if ($ended !== null) {
+            if ($ended['state'] !== Reactivator::STATE_RESUMABLE || !$this->flag($settings, 'resume_on_unsuspend', false)) {
+                // Lifting the flag would not bring the server back; a new term costs money and is never started silently.
+                throw new Exception('This service cannot be unsuspended. ' . $ended['message']
+                    . ($ended['state'] === Reactivator::STATE_RESUMABLE ? ' Use the admin page "ZapX resume".' : ''));
+            }
+            $result = $this->reactivator()->resumeIfEnded(
+                $type,
+                $id,
+                $this->externalServiceId($service),
+                ServiceTypes::BILLING_CYCLE_DAYS[$this->billingCycle($service, (string) ($settings['billing_cycle'] ?? 'match'))] ?? 0,
+                ['start' => $this->flag($settings, 'stop_on_suspend', true)]
+            );
+            if ($result !== null) {
+                self::logResume($service, 'resumed on unsuspend. ' . $result['message']);
+
+                return true;
+            }
+        }
         $this->provisioner()->unsuspend($type, $id, $this->flag($settings, 'stop_on_suspend', true));
 
         return true;
+    }
+
+    /**
+     * Status of a service whose ZapX term is over, null when it still runs. Never blocks an unsuspend: when ZapX cannot
+     * answer it, the service counts as running.
+     *
+     * @return array<string, mixed>|null
+     */
+    private function endedStatus(string $type, string $id): ?array
+    {
+        if (!ServiceTypes::supportsResume($type)) {
+            return null;
+        }
+        try {
+            $status = $this->reactivator()->status($type, $id);
+        } catch (ApiException $e) {
+            return null;
+        }
+
+        return Reactivator::hasEnded($status) ? $status : null;
+    }
+
+    /**
+     * What resuming means for this service right now (admin page "ZapX resume"): the ZapX service (the linked one, else
+     * the one from before "Terminate") and its {@see Reactivator::status()}. Null when there is nothing to resume.
+     *
+     * @return array{type: string, id: string, linked: bool, status: array<string, mixed>}|null
+     */
+    public function resumeStatus(Service $service): ?array
+    {
+        $found = $this->linkedService($service);
+        $linked = $found !== null;
+        if (!$linked) {
+            if ($this->property($service, self::PROP_ORDER_ID) !== '') {
+                return null; // an order is still open
+            }
+            $found = $this->reactivator()->findTerminatedService($this->externalServiceId($service), $this->property($service, self::PROP_CUSTOMER_ID));
+        }
+        if ($found === null) {
+            return null;
+        }
+        $status = $this->reactivator()->status($found[0], $found[1]);
+        if ($linked && $status['state'] === Reactivator::STATE_ACTIVE
+            // Paid in the meantime (open invoice): the suspension flag may still be set. Lifting it is free.
+            && ($service->status === Service::STATUS_SUSPENDED || empty($this->client()->getAssignment($found[0], $found[1])['suspended']))) {
+            return null;
+        }
+
+        return ['type' => $found[0], 'id' => $found[1], 'linked' => $linked, 'status' => $status];
+    }
+
+    /**
+     * Resumes the service for the price the admin confirmed. CHARGES THE ZAPX ACCOUNT AT ONCE. Admin page only: never
+     * return it from getActions(), those buttons belong to the client.
+     *
+     * @return array<string, mixed> result of {@see Reactivator::reactivate()}
+     */
+    public function resumeZapXService(Service $service, ?int $confirmedPriceCents): array
+    {
+        $target = $this->resumeStatus($service);
+        if ($target === null) {
+            throw new Exception('There is no ended or cancelled ZapX service to resume.');
+        }
+        $result = $this->reactivator()->reactivate($target['type'], $target['id'], $this->externalServiceId($service), $confirmedPriceCents, [
+            'customerId' => $this->property($service, self::PROP_CUSTOMER_ID),
+            // A service that is suspended in Paymenter stays suspended until Paymenter unsuspends it.
+            'unsuspend' => !$target['linked'] || $service->status !== Service::STATUS_SUSPENDED,
+        ]);
+        if ($result['result'] !== Reactivator::RESULT_PAYMENT_REQUIRED) {
+            $this->setProperty($service, self::PROP_SERVICE, $target['type'] . ':' . $target['id'], 'ZapX service');
+        }
+        self::logResume($service, $result['message']);
+
+        return $result;
+    }
+
+    /** Money has moved by now: a log that cannot be written must not make the resume look like a failure. */
+    private static function logResume(Service $service, string $message): void
+    {
+        try {
+            Log::info('ZapX Reseller: service #' . $service->id . ': ' . $message);
+        } catch (\Throwable $e) {
+        }
     }
 
     /**
@@ -562,7 +759,7 @@ class ZapX extends Server
                 if ($service !== null) {
                     $extension->ensureLinkedService($service);
                 }
-            } elseif (in_array($type, ['service.suspended', 'service.cancelled', 'service.expiring', 'service.crashed', 'reseller.balance_low', 'reseller.tier_changed'], true)) {
+            } elseif (in_array($type, ['service.suspended', 'service.reactivated', 'service.cancelled', 'service.expiring', 'service.crashed', 'reseller.balance_low', 'reseller.tier_changed'], true)) {
                 Log::warning('ZapX Reseller webhook ' . $type, ['service' => $payload['service'] ?? null, 'data' => $data]);
             }
         } catch (\Throwable $e) {
@@ -605,12 +802,13 @@ class ZapX extends Server
     // Helpers
     // ------------------------------------------------------------------
 
-    private function client(): Client
+    /** @param array<string, mixed> $options options of the SDK client, e.g. a shorter timeout */
+    private function client(array $options = []): Client
     {
         $token = (string) $this->config('api_token');
         $base = Client::normalizeBaseUrl((string) ($this->config('host') ?? ''));
 
-        return new Client($token, $base, [
+        return new Client($token, $base, $options + [
             'userAgent' => 'zapx-reseller-paymenter/' . Client::VERSION,
             'logger' => static function (array $entry): void {
                 if ($entry['status'] >= 400 || $entry['status'] === 0) {
@@ -628,6 +826,11 @@ class ZapX extends Server
     private function provisioner(): Provisioner
     {
         return new Provisioner($this->client());
+    }
+
+    private function reactivator(): Reactivator
+    {
+        return new Reactivator($this->client());
     }
 
     /** Reason of the last ensureLinkedService() call that found an unpaid order (null otherwise). */
@@ -755,7 +958,7 @@ class ZapX extends Server
 
     /**
      * `POST /orders` body from the product settings, overridable per service by configurable options with the
-     * environment variables `plan`, `region`, `game`, `server_name` or `configuration.<key>`.
+     * environment variables `plan`, `region`, `game`, `game_variant`, `server_name` or `configuration.<key>`.
      *
      * @return array<string, mixed>
      */
@@ -780,7 +983,8 @@ class ZapX extends Server
         if ($region !== '') {
             $order['regionSlug'] = $region;
         }
-        $game = (string) ($properties['game'] ?? ($settings['game_slug'] ?? ''));
+        $productGame = (string) ($settings['game_slug'] ?? '');
+        $game = (string) ($properties['game'] ?? $productGame);
         if ($game !== '' && $type === 'gameserver') {
             $order['gameSlug'] = $game;
         }
@@ -809,6 +1013,11 @@ class ZapX extends Server
             $configuration[$nameKey] = mb_substr($name, 0, $type === 'teamspeak' ? 64 : 80);
         }
         $order['configuration'] = $configuration;
+        if ($type === 'gameserver') {
+            // The variant of the product belongs to the game of the product.
+            $productVariant = $game === $productGame ? (string) ($settings['game_variant_slug'] ?? '') : '';
+            $order = Provisioner::withGameVariant($order, (string) ($properties['game_variant'] ?? ''), $productVariant);
+        }
 
         if ($this->flag($settings, 'request_immediate_start', true)) {
             $order['requestImmediateStart'] = true;

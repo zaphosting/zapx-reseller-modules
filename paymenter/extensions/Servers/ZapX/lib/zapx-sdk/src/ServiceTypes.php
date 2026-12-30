@@ -52,6 +52,9 @@ final class ServiceTypes
     /** Service types with `plan-changes` and `billing/cancel` endpoints. */
     private const BILLING = [self::GAMESERVER, self::VSERVER, self::TEAMSPEAK, self::DISCORD_BOT, self::DEDICATED];
 
+    /** Service types that can be brought back after their term has ended (`billing/resume`). Dedicated servers cannot. */
+    private const RESUME = [self::GAMESERVER, self::VSERVER, self::TEAMSPEAK, self::DISCORD_BOT];
+
     private function __construct()
     {
     }
@@ -84,6 +87,11 @@ final class ServiceTypes
     public static function supportsBilling(string $type): bool
     {
         return in_array($type, self::BILLING, true);
+    }
+
+    public static function supportsResume(string $type): bool
+    {
+        return in_array($type, self::RESUME, true);
     }
 
     /**
