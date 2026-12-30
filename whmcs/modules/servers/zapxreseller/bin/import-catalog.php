@@ -8,9 +8,11 @@
  * visibility in WHMCS afterwards. Dry run by default.
  *
  *   php modules/servers/zapxreseller/bin/import-catalog.php --server=<server id> --product=<productSlug> \
- *       --group=<product group id> [--markup=30] [--currency=1] [--game=<gameSlug>] [--region=<regionSlug>] [--apply]
+ *       --group=<product group id> [--markup=30] [--currency=1] [--game=<gameSlug>] [--variant=<gameVariantSlug>] \
+ *       [--region=<regionSlug>] [--apply]
  *
- * Without --product it lists the orderable ZapX products.
+ * Without --product it lists the orderable ZapX products. With --variants=<gameSlug> it lists the variants of a game in
+ * the `value|Label` form of a WHMCS configurable option (name the option "game variant|Server type").
  */
 
 if (PHP_SAPI !== 'cli') {
@@ -21,10 +23,11 @@ require_once __DIR__ . '/../../../../init.php';
 require_once __DIR__ . '/../lib/Support.php';
 
 use WHMCS\Database\Capsule;
+use ZapX\Reseller\Provisioner;
 use ZapX\Reseller\ServiceTypes;
 use ZapXResellerWhmcs\Support;
 
-$args = getopt('', ['server:', 'product::', 'group::', 'markup::', 'currency::', 'game::', 'region::', 'apply']);
+$args = getopt('', ['server:', 'product::', 'group::', 'markup::', 'currency::', 'game::', 'variant::', 'variants::', 'region::', 'apply']);
 
 $serverRow = null;
 foreach (Support::servers() as $row) {
@@ -38,6 +41,14 @@ if ($serverRow === null) {
 }
 
 $client = Support::client(Support::serverParamsFromRow($serverRow));
+
+if (!empty($args['variants'])) {
+    foreach ($client->listGameVariants((string) $args['variants']) as $variant) {
+        echo $variant['gameVariantSlug'] . '|' . Provisioner::gameVariantLabel($variant) . "\n";
+    }
+    exit(0);
+}
+
 $products = $client->listProducts();
 
 if (empty($args['product'])) {
@@ -110,6 +121,7 @@ foreach ($plans as $plan) {
         'configoption9' => 'on',
         'configoption10' => 'on',
         'configoption11' => '20',
+        'configoption12' => (string) ($args['variant'] ?? ''),
         'pricing' => [$currencyId => ['monthly' => $price]],
     ]);
     if (($result['result'] ?? '') !== 'success') {

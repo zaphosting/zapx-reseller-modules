@@ -16,7 +16,7 @@ namespace ZapX\Reseller;
  */
 final class Client
 {
-    public const VERSION = '1.0.0';
+    public const VERSION = '1.1.0';
 
     public const DEFAULT_BASE_URL = 'https://zap-hosting.com/api/v1';
 
@@ -26,7 +26,7 @@ final class Client
 
     private int $timeout;
 
-    /** Read timeout of `POST /orders` (payment + checkout can take longer than other calls). */
+    /** Read timeout of `POST /orders` and `billing/resume` (payment + checkout can take longer than other calls). */
     private int $orderTimeout;
 
     private int $connectTimeout;
@@ -318,13 +318,7 @@ final class Client
         }
         // The checkout (payment, invoice) regularly takes longer than 30 s. A timeout is safe to retry thanks to the
         // idempotency key, but a longer wait avoids the second request.
-        $timeout = $this->timeout;
-        $this->timeout = $this->orderTimeout;
-        try {
-            $data = $this->request('POST', '/orders', null, $order, $headers);
-        } finally {
-            $this->timeout = $timeout;
-        }
+        $data = $this->requestWithTimeout($this->orderTimeout, 'POST', '/orders', $order, $headers);
 
         return $data['order'] ?? $data;
     }
@@ -399,12 +393,32 @@ final class Client
         return $data['regions'] ?? $data;
     }
 
-    /** `GET /games`. */
+    /**
+     * `GET /games` (needs `orders.view`): `gameSlug`, `name` and `variants[]` (`gameVariantSlug`, `name`, `minRamMb`,
+     * `minDiskMb`), the choices of a game at order time, e.g. Rust with Vanilla, Oxide or Carbon. Send the slug as
+     * `gameVariantSlug` next to `gameSlug` in {@see previewOrder()} and {@see createOrder()}.
+     */
     public function listGames(): array
     {
         $data = $this->request('GET', '/games');
 
         return $data['games'] ?? $data;
+    }
+
+    /**
+     * Variants of one game (`variants[]` of {@see listGames()}), empty when the game is unknown or has no choice.
+     *
+     * @return array<int, array{gameVariantSlug: string, name: string, minRamMb: ?int, minDiskMb: ?int}>
+     */
+    public function listGameVariants(string $gameSlug): array
+    {
+        foreach ($this->listGames() as $game) {
+            if (($game['gameSlug'] ?? null) === $gameSlug) {
+                return is_array($game['variants'] ?? null) ? $game['variants'] : [];
+            }
+        }
+
+        return [];
     }
 
     /** `GET /regions`. */
@@ -514,6 +528,11 @@ final class Client
         return $this->request('POST', $this->servicePath($serviceType, $serviceId) . '/billing/cancel', null, $body);
     }
 
+    /**
+     * `POST /<collection>/{id}/billing/revoke-cancellation`: takes back a cancellation while the term still runs; the
+     * service renews again at the end of the term. Nothing is charged now. Without a payment method the account balance
+     * must cover the next renewal, otherwise `409 payment_method_required`. Needs `<type>.billing.renew`.
+     */
     public function revokeCancellation(string $serviceType, string $serviceId): array
     {
         return $this->request(
@@ -522,6 +541,39 @@ final class Client
             null,
             ['confirm' => true]
         );
+    }
+
+    /**
+     * `GET /<collection>/{id}/billing/resume`: can a cancelled service whose term has ended be brought back, until when
+     * (`dataDeletesAt`, `daysLeft`) and what is charged now (`priceCents`; 0 with `freeResume` set). Read only.
+     * `available: false` comes with `code` and `reason`. Not for dedicated servers and domains. Needs `<type>.view`.
+     *
+     * @return array<string, mixed>
+     */
+    public function getResumeOffer(string $serviceType, string $serviceId): array
+    {
+        $data = $this->request('GET', $this->resumePath($serviceType, $serviceId));
+
+        return $data['resume'] ?? $data;
+    }
+
+    /**
+     * `POST /<collection>/{id}/billing/resume`: starts a new term of an ended service and CHARGES YOUR ZAPX ACCOUNT AT
+     * ONCE. `$expectedPriceCents` is the `priceCents` of {@see getResumeOffer()} you confirmed; another price is refused
+     * with `409 resume_price_changed` and nothing is charged. `status` is `activated` (paid) or `payment_required`
+     * (`paymentUrl`, for the owner of the ZapX account only); calling again retries the same invoice, never a second
+     * term. At most 10 calls per hour. Needs `<type>.billing.renew` and `orders.create`.
+     *
+     * @return array{serviceType: string, serviceId: string, priceCents: int, currency: string, status: string, declined: bool, requiresAction: bool, paymentUrl?: ?string}
+     */
+    public function resumeService(string $serviceType, string $serviceId, int $expectedPriceCents): array
+    {
+        $data = $this->requestWithTimeout($this->orderTimeout, 'POST', $this->resumePath($serviceType, $serviceId), [
+            'confirm' => true,
+            'expectedPriceCents' => $expectedPriceCents,
+        ]);
+
+        return $data['resume'] ?? $data;
     }
 
     // ------------------------------------------------------------------
@@ -742,6 +794,31 @@ final class Client
     private static function isList(array $value): bool
     {
         return $value === [] || array_keys($value) === range(0, count($value) - 1);
+    }
+
+    /**
+     * @param array<string, mixed> $body
+     * @param array<string, string> $headers
+     * @return mixed
+     */
+    private function requestWithTimeout(int $timeout, string $method, string $path, array $body, array $headers = [])
+    {
+        $previous = $this->timeout;
+        $this->timeout = $timeout;
+        try {
+            return $this->request($method, $path, null, $body, $headers);
+        } finally {
+            $this->timeout = $previous;
+        }
+    }
+
+    private function resumePath(string $serviceType, string $serviceId): string
+    {
+        if (!ServiceTypes::supportsResume($serviceType)) {
+            throw new \InvalidArgumentException('Service type ' . $serviceType . ' cannot be resumed after its term has ended');
+        }
+
+        return $this->servicePath($serviceType, $serviceId) . '/billing/resume';
     }
 
     private function servicePath(string $serviceType, string $serviceId): string

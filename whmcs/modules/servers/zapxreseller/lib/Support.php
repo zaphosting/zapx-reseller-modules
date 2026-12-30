@@ -7,6 +7,7 @@ namespace ZapXResellerWhmcs;
 use WHMCS\Database\Capsule;
 use ZapX\Reseller\Client;
 use ZapX\Reseller\Provisioner;
+use ZapX\Reseller\Reactivator;
 
 /**
  * Shared helpers of the WHMCS module, hooks, webhook receiver and CLI tools.
@@ -27,6 +28,13 @@ final class Support
     public const FIELD_SERVICE = 'ZapX Service';
     public const FIELD_CUSTOMER_ID = 'ZapX Customer ID';
     public const FIELD_GENERATION = 'ZapX Order Generation';
+    public const FIELD_RESUME_CONFIRMATION = 'ZapX Resume Confirmation';
+
+    /** Seconds in which the second click on "Resume ZapX Service" confirms the price shown by the first one. */
+    public const RESUME_CONFIRMATION_TTL = 600;
+
+    /** A second click before that is a double click, not a confirmation of a price somebody has read. */
+    public const RESUME_CONFIRMATION_MIN_AGE = 4;
 
     /** Indexes of the product module settings (configoptionN). Keep in sync with zapxreseller_ConfigOptions(). */
     public const OPT_PRODUCT_TYPE = 1;
@@ -40,6 +48,11 @@ final class Support
     public const OPT_IMMEDIATE_START = 9;
     public const OPT_STOP_ON_SUSPEND = 10;
     public const OPT_WAIT_SECONDS = 11;
+    public const OPT_GAME_VARIANT = 12;
+    public const OPT_RESUME_ON_UNSUSPEND = 13;
+
+    /** @var callable|null Replaces the HTTP transport of the SDK in the offline tests. */
+    public static $transport = null;
 
     private static ?string $currentToken = null;
 
@@ -66,6 +79,7 @@ final class Support
         }
 
         return new Client($token, Client::normalizeBaseUrl($host, true), [
+            'transport' => self::$transport,
             'userAgent' => 'zapx-reseller-whmcs/' . Client::VERSION . (defined('WHMCS_VERSION') ? ' WHMCS/' . WHMCS_VERSION : ''),
             'logger' => static function (array $entry) use ($token): void {
                 self::logApiCall($entry, $token);
@@ -77,6 +91,55 @@ final class Support
     public static function provisioner(array $params): Provisioner
     {
         return new Provisioner(self::client($params));
+    }
+
+    /** @param array<string, mixed> $params */
+    public static function reactivator(array $params): Reactivator
+    {
+        return new Reactivator(self::client($params));
+    }
+
+    /**
+     * The ZapX service "Resume ZapX Service" works on: the linked one, else the one this WHMCS service had before it was
+     * terminated. Null while an order is open and when there is none.
+     *
+     * @return array{type: string, id: string, linked: bool}|null
+     */
+    public static function resumeTarget(array $params): ?array
+    {
+        $linked = self::linkedService($params);
+        if ($linked !== null) {
+            return ['type' => $linked[0], 'id' => $linked[1], 'linked' => true];
+        }
+        if (self::getProperty($params, self::FIELD_ORDER_ID) !== '') {
+            return null;
+        }
+        $customerId = self::getProperty($params, self::FIELD_CUSTOMER_ID);
+        $found = self::reactivator($params)->findTerminatedService(self::externalServiceId($params), $customerId !== '' ? $customerId : null);
+
+        return $found !== null ? ['type' => $found[0], 'id' => $found[1], 'linked' => false] : null;
+    }
+
+    /** What the admin confirms with the second click; changes with the service, its state and the price. */
+    public static function resumeFingerprint(array $target, array $status): string
+    {
+        return $target['type'] . ':' . $target['id'] . '|' . $status['state'] . '|' . ($status['priceCents'] ?? '-') . '|' . ($status['currency'] ?? '-');
+    }
+
+    /** @return string `none`, `early` (double click) or `confirmed` */
+    public static function resumeConfirmation(array $params, string $fingerprint): string
+    {
+        $stored = self::getProperty($params, self::FIELD_RESUME_CONFIRMATION);
+        $split = strrpos($stored, '|');
+        if ($split === false) {
+            return 'none';
+        }
+        $age = time() - (int) substr($stored, $split + 1);
+        if (substr($stored, 0, $split) !== $fingerprint || $age < 0 || $age > self::RESUME_CONFIRMATION_TTL) {
+            return 'none';
+        }
+
+        return $age < self::RESUME_CONFIRMATION_MIN_AGE ? 'early' : 'confirmed';
     }
 
     /** @param array<string, mixed> $entry */
@@ -270,7 +333,7 @@ final class Support
 
     /**
      * Builds the `POST /orders` body from the product module settings, overridable per service by
-     * configurable options or custom fields named `region`, `game`, `plan`, `server name`, or
+     * configurable options or custom fields named `region`, `game`, `game variant`, `plan`, `server name`, or
      * `configuration.<key>` (merged into `configuration`), e.g. a configurable option
      * `configuration.templateId|Operating System`.
      *
@@ -278,6 +341,7 @@ final class Support
      */
     public static function buildOrder(array $params): array
     {
+        self::bootSdk();
         $type = self::option($params, self::OPT_PRODUCT_TYPE, 'gameserver');
         $overrides = self::overrides($params);
 
@@ -300,7 +364,8 @@ final class Support
         if ($region !== '') {
             $order['regionSlug'] = $region;
         }
-        $game = $overrides['game'] ?? self::option($params, self::OPT_GAME_SLUG);
+        $productGame = self::option($params, self::OPT_GAME_SLUG);
+        $game = $overrides['game'] ?? $productGame;
         if ($game !== '' && $type === 'gameserver') {
             $order['gameSlug'] = $game;
         }
@@ -314,6 +379,11 @@ final class Support
             $configuration[$nameKey] = self::serverName($params, $overrides['serverName'] ?? null, $type === 'teamspeak' ? 64 : 80);
         }
         $order['configuration'] = $configuration;
+        if ($type === 'gameserver') {
+            // The variant of the product settings belongs to the game of the product settings.
+            $productVariant = $game === $productGame ? self::option($params, self::OPT_GAME_VARIANT) : '';
+            $order = Provisioner::withGameVariant($order, $overrides['gameVariant'] ?? '', $productVariant);
+        }
 
         $resourceConfig = self::decodeJsonOption($params, self::OPT_RESOURCE_CONFIG_JSON, 'Resource Config JSON');
         if ($resourceConfig !== []) {
@@ -345,7 +415,7 @@ final class Support
         return $slug;
     }
 
-    /** @return array{plan?: string, region?: string, game?: string, serverName?: string, configuration: array<string, mixed>} */
+    /** @return array{plan?: string, region?: string, game?: string, gameVariant?: string, serverName?: string, configuration: array<string, mixed>} */
     private static function overrides(array $params): array
     {
         $result = ['configuration' => []];
@@ -380,6 +450,11 @@ final class Support
                     case 'game':
                     case 'gameslug':
                         $result['game'] = $value;
+                        break;
+                    case 'game variant':
+                    case 'gamevariant':
+                    case 'gamevariantslug':
+                        $result['gameVariant'] = $value;
                         break;
                     case 'server name':
                     case 'servername':

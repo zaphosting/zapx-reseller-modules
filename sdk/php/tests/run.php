@@ -13,6 +13,7 @@ use ZapX\Reseller\ApiException;
 use ZapX\Reseller\Client;
 use ZapX\Reseller\Provisioner;
 use ZapX\Reseller\ProvisioningException;
+use ZapX\Reseller\Reactivator;
 use ZapX\Reseller\WebhookSignatureException;
 use ZapX\Reseller\WebhookVerifier;
 
@@ -267,6 +268,193 @@ $sum = ZapX\Reseller\ServiceSummary::fromDetail('discord_bot', ['name' => 'Bot',
 check($sum['address'] === null && $sum['tone'] === 'off' && $sum['details']['Resources'] === '1 GB RAM, 10 GB storage', 'summary hides provider host names');
 $sum = ZapX\Reseller\ServiceSummary::fromDetail('teamspeak', ['name' => 'TS', 'status' => 'installing', 'port' => 9987, 'defaultDomain' => 'x.zap.cloud', 'customDomain' => 'ts.acme.example']);
 check($sum['address'] === 'ts.acme.example:9987' && $sum['tone'] === 'busy', 'summary teamspeak custom domain');
+
+// --- resume after the end of the term --------------------------------------------------
+/** @param array<string, mixed> $extra */
+function offer(array $extra = []): array
+{
+    return ['resume' => $extra + [
+        'serviceType' => 'gameserver', 'serviceId' => 'gs_9', 'available' => true, 'code' => null, 'reason' => null,
+        'priceCents' => 999, 'currency' => 'eur', 'billingInterval' => 'day', 'billingIntervalCount' => 30,
+        'dataDeletesAt' => '2027-01-06T10:00:00.000Z', 'daysLeft' => 5,
+        'payment' => ['creditAppliedCents' => 500, 'chargeCents' => 499, 'paymentMethodType' => 'card', 'payable' => true],
+        'freeResume' => null, 'awaitingPayment' => null,
+    ]];
+}
+$notEnded = ['resume' => ['serviceType' => 'gameserver', 'serviceId' => 'gs_9', 'available' => false, 'code' => 'service_not_ended', 'reason' => 'The service has not ended']];
+function reactivator(FakeTransport $t): Reactivator
+{
+    return new Reactivator(client($t), ['sleeper' => static function (int $s): void {
+    }]);
+}
+/** @return string[] */
+function calls(FakeTransport $t): array
+{
+    return array_map(static fn (array $r): string => $r['method'] . ' ' . preg_replace('#^/api/v1#', '', (string) parse_url($r['url'], PHP_URL_PATH)), $t->requests);
+}
+
+$t = new FakeTransport();
+$t->on('GET', '#/reseller/assignments$#', 200, ['assignments' => [
+    ['serviceType' => 'gameserver', 'serviceId' => 'gs_other', 'externalServiceId' => '10010:terminated:1799999999'],
+    ['serviceType' => 'gameserver', 'serviceId' => 'gs_old', 'externalServiceId' => '1001:terminated:1700000000'],
+    ['serviceType' => 'gameserver', 'serviceId' => 'gs_9', 'externalServiceId' => '1001:terminated:1700000500'],
+    ['serviceType' => 'gameserver', 'serviceId' => 'gs_live', 'externalServiceId' => null],
+]]);
+check(reactivator($t)->findTerminatedService('1001', 'cust_1') === ['gameserver', 'gs_9'], 'latest terminated service found, other ids ignored');
+check(strpos($t->requests[0]['url'], 'customerId=cust_1') !== false, 'terminated lookup limited to the end customer');
+
+$t = new FakeTransport();
+$t->on('GET', '#/gameservers/gs_9/billing/resume$#', 200, offer());
+$st = reactivator($t)->status('gameserver', 'gs_9');
+check($st['state'] === 'resumable' && $st['priceCents'] === 999 && $st['termDays'] === 30 && $st['payable'] === true, 'status resumable');
+check(strpos($st['message'], '9.99 EUR') !== false && strpos($st['message'], '5.00 EUR') !== false && strpos($st['message'], '2027-01-06') !== false, 'status names price, balance part and deadline');
+
+$t = new FakeTransport();
+$t->on('GET', '#/billing/resume$#', 200, offer(['priceCents' => 0, 'freeResume' => ['availableUntil' => '2026-12-31T09:00:00.000Z', 'paidUntil' => '2027-01-20T00:00:00.000Z', 'endsAt' => null, 'renewalPriceCents' => 999]]));
+$st = reactivator($t)->status('gameserver', 'gs_9');
+check($st['priceCents'] === 0 && $st['renewalPriceCents'] === 999 && strpos($st['message'], 'free of charge') !== false && strpos($st['message'], 'renews for 9.99 EUR') !== false, 'free resume names the renewal price');
+
+$t = new FakeTransport();
+$t->on('GET', '#/billing/resume$#', 200, ['resume' => ['available' => false, 'code' => 'service_data_deleted', 'reason' => 'The data was deleted']]);
+$st = reactivator($t)->status('vserver', 'vs_1');
+check($st['state'] === 'unavailable' && $st['code'] === 'service_data_deleted', 'status unavailable');
+$t = new FakeTransport();
+$t->on('GET', '#/dedicated-servers/d1/billing$#', 200, ['billing' => ['subscription' => ['status' => 'canceled'], 'cancellation' => ['pending' => false]]])
+  ->on('GET', '#/dedicated-servers/d1/billing$#', 200, ['billing' => ['subscription' => ['status' => 'active'], 'cancellation' => ['pending' => true, 'effectiveAt' => '2027-01-14T00:00:00.000Z']]]);
+check(reactivator($t)->status('dedicated', 'd1')['state'] === 'unavailable', 'ended dedicated servers are never resumed');
+check(reactivator($t)->status('dedicated', 'd1')['state'] === 'cancellation_pending' && count($t->requests) === 2, 'pending cancellation of a dedicated server can be taken back');
+$ended = static fn (string $state, ?string $code): bool => Reactivator::hasEnded(['state' => $state, 'code' => $code]);
+check($ended('resumable', null) && $ended('unavailable', 'resume_unpaid_invoice') && $ended('unavailable', 'service_data_deleted')
+    && !$ended('active', 'service_not_ended') && !$ended('unavailable', 'billing_lifetime_service') && !$ended('unavailable', 'some_new_code'), 'ended terms are told apart from running ones');
+try {
+    client(new FakeTransport())->resumeService('dedicated', 'd1', 100);
+    check(false, 'dedicated resume refused');
+} catch (InvalidArgumentException $e) {
+    check(true, 'dedicated resume refused');
+}
+
+// paid resume: charge, link, unsuspend, start once ZapX lifted its suspension
+$t = new FakeTransport();
+$t->on('GET', '#/billing/resume$#', 200, offer())
+  ->on('GET', '#/reseller/assignments$#', 200, ['assignments' => []])
+  ->on('POST', '#/gameservers/gs_9/billing/resume$#', 200, ['resume' => ['status' => 'activated', 'priceCents' => 999, 'currency' => 'eur', 'declined' => false, 'requiresAction' => false, 'paymentUrl' => null]])
+  ->on('PUT', '#/reseller/assignments/gameserver/gs_9$#', 200, [])
+  ->on('PUT', '#/suspension$#', 200, [])
+  ->on('POST', '#/gameservers/gs_9/start$#', 409, null, [], 'service_suspended')
+  ->on('POST', '#/gameservers/gs_9/start$#', 202, []);
+$res = reactivator($t)->reactivate('gameserver', 'gs_9', '1001', 999, ['customerId' => 'cust_1']);
+check($res['result'] === 'activated' && $res['priceCents'] === 999 && $res['started'] === true, 'resume activated and started');
+check(json_decode((string) $t->requests[2]['body'], true) === ['confirm' => true, 'expectedPriceCents' => 999], 'resume sends confirm + expected price');
+check(json_decode((string) $t->requests[3]['body'], true) === ['externalServiceId' => '1001', 'customerId' => 'cust_1'], 'service linked to the billing service again');
+
+// price not confirmed / changed: no POST at all
+foreach ([null, 899, 0] as $confirmed) {
+    $t = new FakeTransport();
+    $t->on('GET', '#/billing/resume$#', 200, offer())->on('GET', '#/reseller/assignments$#', 200, ['assignments' => []]);
+    try {
+        reactivator($t)->reactivate('gameserver', 'gs_9', '1001', $confirmed);
+        check(false, 'unconfirmed price refused');
+    } catch (ProvisioningException $e) {
+        check(strpos($e->getMessage(), 'Nothing was charged') === 0 && !in_array('POST /gameservers/gs_9/billing/resume', calls($t), true), 'price ' . json_encode($confirmed) . ' not charged');
+    }
+}
+
+// another service already uses the id: refused before the charge
+$t = new FakeTransport();
+$t->on('GET', '#/billing/resume$#', 200, offer())
+  ->on('GET', '#/reseller/assignments$#', 200, ['assignments' => [['serviceType' => 'gameserver', 'serviceId' => 'gs_new', 'externalServiceId' => '1001']]]);
+try {
+    reactivator($t)->reactivate('gameserver', 'gs_9', '1001', 999);
+    check(false, 'taken id refused');
+} catch (ProvisioningException $e) {
+    check(strpos($e->getMessage(), 'gs_new') !== false && count($t->requests) === 2, 'taken id refused before the charge');
+}
+
+// payment open: nothing linked, link returned separately
+$t = new FakeTransport();
+$t->on('GET', '#/billing/resume$#', 200, offer())
+  ->on('GET', '#/reseller/assignments$#', 200, ['assignments' => []])
+  ->on('POST', '#/billing/resume$#', 200, ['resume' => ['status' => 'payment_required', 'priceCents' => 999, 'currency' => 'eur', 'declined' => false, 'requiresAction' => true, 'paymentUrl' => 'https://pay.example/i/1']]);
+$res = reactivator($t)->reactivate('gameserver', 'gs_9', '1001', 999);
+check($res['result'] === 'payment_required' && $res['paymentUrl'] === 'https://pay.example/i/1' && strpos($res['message'], 'pay.example') === false && count($t->requests) === 3, 'open payment: not linked, payment link kept out of the message');
+
+// lost answer of the charge: state is read again, no second POST
+$t = new FakeTransport();
+$t->on('GET', '#/billing/resume$#', 200, offer())
+  ->on('GET', '#/reseller/assignments$#', 200, ['assignments' => []])
+  ->on('POST', '#/billing/resume$#', 504, null)
+  ->on('GET', '#/billing/resume$#', 200, $notEnded)
+  ->on('GET', '#/gameservers/gs_9/billing$#', 200, ['billing' => ['subscription' => ['status' => 'active'], 'cancellation' => ['pending' => false]]])
+  ->on('PUT', '#/reseller/assignments/gameserver/gs_9$#', 200, [])
+  ->on('PUT', '#/suspension$#', 200, []);
+$res = reactivator($t)->reactivate('gameserver', 'gs_9', '1001', 999, ['start' => false]);
+check($res['result'] === 'activated' && count(array_keys(calls($t), 'POST /gameservers/gs_9/billing/resume', true)) === 1, 'lost answer cleared up without a second charge');
+
+// missing permission is explained
+$t = new FakeTransport();
+$t->on('GET', '#/billing/resume$#', 200, offer())
+  ->on('GET', '#/reseller/assignments$#', 200, ['assignments' => []])
+  ->on('POST', '#/billing/resume$#', 403, null, [], 'api_permission_denied');
+try {
+    reactivator($t)->reactivate('gameserver', 'gs_9', '1001', 999);
+    check(false, 'permission hint');
+} catch (ProvisioningException $e) {
+    check(strpos($e->getMessage(), 'gameserver.billing.renew and orders.create') !== false, 'permission hint');
+}
+
+// cancellation still pending: revoke instead of a new term; suspended billing service stays off
+$t = new FakeTransport();
+$t->on('GET', '#/billing/resume$#', 200, $notEnded)
+  ->on('GET', '#/gameservers/gs_9/billing$#', 200, ['billing' => ['subscription' => ['status' => 'active'], 'cancellation' => ['pending' => true, 'effectiveAt' => '2027-01-14T00:00:00.000Z']]])
+  ->on('GET', '#/reseller/assignments$#', 200, ['assignments' => [['serviceType' => 'gameserver', 'serviceId' => 'gs_9', 'externalServiceId' => '1001']]])
+  ->on('POST', '#/billing/revoke-cancellation$#', 200, ['billing' => []])
+  ->on('PUT', '#/reseller/assignments/gameserver/gs_9$#', 200, []);
+$res = reactivator($t)->reactivate('gameserver', 'gs_9', '1001', null, ['unsuspend' => false]);
+check($res['result'] === 'cancellation_revoked' && $res['priceCents'] === 0 && count($t->requests) === 5, 'pending cancellation taken back, suspension untouched');
+$t = new FakeTransport();
+$t->on('GET', '#/billing/resume$#', 200, $notEnded)
+  ->on('GET', '#/gameservers/gs_9/billing$#', 200, ['billing' => ['subscription' => ['status' => 'active'], 'cancellation' => ['pending' => true, 'effectiveAt' => '2027-01-14T00:00:00.000Z']]])
+  ->on('GET', '#/reseller/assignments$#', 200, ['assignments' => []])
+  ->on('POST', '#/billing/revoke-cancellation$#', 409, null, [], 'payment_method_required');
+try {
+    reactivator($t)->reactivate('gameserver', 'gs_9', '1001');
+    check(false, 'revoke without funds explained');
+} catch (ProvisioningException $e) {
+    check(strpos($e->getMessage(), 'top up its balance') !== false, 'revoke without funds explained');
+}
+
+// automation: only for ended services, same term length, payable
+$t = new FakeTransport();
+$t->on('GET', '#/billing/resume$#', 200, $notEnded)
+  ->on('GET', '#/gameservers/gs_9/billing$#', 200, ['billing' => ['subscription' => ['status' => 'active'], 'cancellation' => ['pending' => true, 'effectiveAt' => null]]]);
+check(reactivator($t)->resumeIfEnded('gameserver', 'gs_9', '1001', 30) === null, 'automation leaves a running service alone');
+foreach ([['365 days', offer(['billingIntervalCount' => 365])], ['not payable', offer(['payment' => ['creditAppliedCents' => 0, 'chargeCents' => 999, 'payable' => false]])]] as [$label, $answer]) {
+    $t = new FakeTransport();
+    $t->on('GET', '#/billing/resume$#', 200, $answer);
+    try {
+        reactivator($t)->resumeIfEnded('gameserver', 'gs_9', '1001', 30);
+        check(false, 'automation refuses: ' . $label);
+    } catch (ProvisioningException $e) {
+        check(strpos($e->getMessage(), 'not resumed automatically') !== false && count($t->requests) === 1, 'automation refuses: ' . $label);
+    }
+}
+
+// --- game variants -------------------------------------------------------------------------
+$games = ['games' => [
+    ['gameSlug' => 'rust', 'name' => 'Rust', 'productSlug' => 'gameserver', 'variants' => [['gameVariantSlug' => 'rust-vanilla', 'name' => 'Vanilla', 'minRamMb' => null, 'minDiskMb' => null], ['gameVariantSlug' => 'rust-oxide', 'name' => 'Oxide Mod', 'minRamMb' => 3072, 'minDiskMb' => null]]],
+    ['gameSlug' => 'terraria', 'name' => 'Terraria', 'productSlug' => 'gameserver', 'variants' => []],
+]];
+$t = new FakeTransport();
+$t->on('GET', '#/games$#', 200, $games)->on('GET', '#/games$#', 200, $games);
+check(count(client($t)->listGameVariants('rust')) === 2 && client($t)->listGameVariants('terraria') === [], 'variants of a game');
+check(Provisioner::gameVariantLabel($games['games'][0]['variants'][1]) === 'Oxide Mod (from 3 GB RAM)', 'variant label with minimum');
+$base = ['gameSlug' => 'rust', 'configuration' => ['serverName' => 'x']];
+check(Provisioner::withGameVariant($base, '', '') === $base, 'no variant: order unchanged');
+check((Provisioner::withGameVariant($base, '', 'rust-oxide')['gameVariantSlug'] ?? null) === 'rust-oxide', 'product variant sent on the top level');
+$legacy = ['gameSlug' => 'rust', 'configuration' => ['gameVariantSlug' => 'rust-carbon']];
+check(Provisioner::withGameVariant($legacy, '', 'rust-oxide') === $legacy, 'configuration.gameVariantSlug (1.0.0) stays as it is');
+$picked = Provisioner::withGameVariant($legacy, 'rust-vanilla', 'rust-oxide');
+check($picked['gameVariantSlug'] === 'rust-vanilla' && $picked['configuration'] === [], 'choice of the service replaces both');
 
 echo "\n$count checks, $failures failed\n";
 exit($failures > 0 ? 1 : 0);

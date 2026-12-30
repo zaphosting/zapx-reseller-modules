@@ -20,6 +20,7 @@ require_once __DIR__ . '/lib/Support.php';
 use ZapX\Reseller\ApiException;
 use ZapX\Reseller\Provisioner;
 use ZapX\Reseller\ProvisioningException;
+use ZapX\Reseller\Reactivator;
 use ZapX\Reseller\ServiceSummary;
 use ZapX\Reseller\ServiceTypes;
 use ZapXResellerWhmcs\Support;
@@ -41,7 +42,7 @@ function zapxreseller_MetaData()
 }
 
 /**
- * Product module settings (configoption1..11). Order matters: see Support::OPT_*.
+ * Product module settings (configoption1..13). Order matters, append new ones at the end: see Support::OPT_*.
  */
 function zapxreseller_ConfigOptions()
 {
@@ -129,6 +130,20 @@ function zapxreseller_ConfigOptions()
             'Default' => '20',
             'Description' => 'How long CreateAccount waits for the service before finishing asynchronously (cron/webhook)',
         ],
+        'Game Variant' => [
+            'Type' => 'text',
+            'Size' => '30',
+            'Loader' => 'zapxreseller_LoadGameVariants',
+            'Description' => 'gameVariantSlug of the game above, e.g. rust-oxide (empty = standard variant of the game; a '
+                . 'configurable option "game variant" lets the client choose)',
+            'SimpleMode' => true,
+        ],
+        'Resume On Unsuspend' => [
+            'Type' => 'yesno',
+            'Default' => '',
+            'Description' => 'Off by default. When WHMCS unsuspends a service (e.g. its overdue invoice was paid) whose ZapX '
+                . 'term has ended, start a new ZapX term automatically. This charges your ZapX account at once.',
+        ],
     ];
 }
 
@@ -206,6 +221,32 @@ function zapxreseller_LoadGames(array $params)
     return $options;
 }
 
+/** Variants of the selected game; of every game when WHMCS does not pass the game (or it is not saved yet). */
+function zapxreseller_LoadGameVariants(array $params)
+{
+    $gameSlug = Support::option($params, Support::OPT_GAME_SLUG);
+    $labels = [];
+    foreach (Support::client($params)->listGames() as $game) {
+        if ($gameSlug !== '' && ($game['gameSlug'] ?? null) !== $gameSlug) {
+            continue;
+        }
+        foreach ((array) ($game['variants'] ?? []) as $variant) {
+            // Slugs are unique per game only ("standard" exists for FiveM and RedM).
+            $labels[(string) $variant['gameVariantSlug']][] = ($gameSlug === '' ? ($game['name'] ?? $game['gameSlug']) . ': ' : '')
+                . Provisioner::gameVariantLabel($variant);
+        }
+    }
+    $options = [];
+    foreach ($labels as $slug => $names) {
+        $options[$slug] = implode(' / ', $names);
+    }
+    if ($gameSlug === '') {
+        asort($options);
+    }
+
+    return ['' => '(standard variant of the game)'] + $options;
+}
+
 // ----------------------------------------------------------------------------
 // Connection test
 // ----------------------------------------------------------------------------
@@ -231,7 +272,8 @@ function zapxreseller_TestConnection(array $params)
         return ['success' => true, 'error' => ''];
     } catch (ApiException $e) {
         $hint = $e->getStatus() === 403
-            ? ' Check the token permissions: reseller.view, reseller.manage, orders.view, orders.create and the service permissions.'
+            ? ' Check the token permissions: reseller.view, reseller.manage, orders.view, orders.create and the '
+                . 'service permissions of the product types you sell (<type>.view, .start/.stop/.restart, .plan_change, .billing.cancel, .billing.renew).'
             : '';
 
         return ['success' => false, 'error' => $e->describe() . $hint];
@@ -327,10 +369,50 @@ function zapxreseller_SuspendAccount(array $params)
 function zapxreseller_UnsuspendAccount(array $params)
 {
     return zapxreseller_withService($params, static function (string $type, string $id) use ($params): string {
+        $ended = zapxreseller_endedStatus($params, $type, $id);
+        if ($ended !== null) {
+            if ($ended['state'] !== Reactivator::STATE_RESUMABLE || !Support::optionEnabled($params, Support::OPT_RESUME_ON_UNSUSPEND, false)) {
+                // Lifting the flag would not bring the server back; a new term costs money and is never started silently.
+                return 'This service cannot be unsuspended. ' . $ended['message']
+                    . ($ended['state'] === Reactivator::STATE_RESUMABLE ? ' Use the button "Resume ZapX Service".' : '');
+            }
+            $result = Support::reactivator($params)->resumeIfEnded(
+                $type,
+                $id,
+                Support::externalServiceId($params),
+                ServiceTypes::BILLING_CYCLE_DAYS[Support::billingCycle($params)] ?? 0,
+                ['start' => Support::optionEnabled($params, Support::OPT_STOP_ON_SUSPEND, true)]
+            );
+            if ($result !== null) {
+                logModuleCall(Support::MODULE, 'ResumeOnUnsuspend', $type . ':' . $id, $result['message'], '', Support::secretsToMask($params));
+
+                return 'success';
+            }
+        }
         Support::provisioner($params)->unsuspend($type, $id, Support::optionEnabled($params, Support::OPT_STOP_ON_SUSPEND, true));
 
         return 'success';
     });
+}
+
+/**
+ * Status of a service whose ZapX term is over, null when it still runs. The check never blocks an unsuspend: when ZapX
+ * cannot answer it, the service counts as running.
+ *
+ * @return array<string, mixed>|null
+ */
+function zapxreseller_endedStatus(array $params, string $type, string $id)
+{
+    if (!ServiceTypes::supportsResume($type)) {
+        return null;
+    }
+    try {
+        $status = Support::reactivator($params)->status($type, $id);
+    } catch (ApiException $e) {
+        return null;
+    }
+
+    return Reactivator::hasEnded($status) ? $status : null;
 }
 
 /**
@@ -465,6 +547,7 @@ function zapxreseller_AdminCustomButtonArray()
         'Stop' => 'stop',
         'Restart' => 'restart',
         'Resolve ZapX Order' => 'resolveOrder',
+        'Resume ZapX Service' => 'resumeService',
     ];
 }
 
@@ -531,6 +614,69 @@ function zapxreseller_resolveOrder(array $params)
     }
 }
 
+/**
+ * Admin button "Resume ZapX Service": brings back a service whose ZapX term has ended (new term, charged to the ZapX
+ * account at once) or whose cancellation is still pending. Works for the linked service and for the one a terminated
+ * WHMCS service had before. The first click only shows what it costs, the second one within 10 minutes does it.
+ *
+ * Admin only: never add it to zapxreseller_ClientAreaCustomButtonArray().
+ */
+function zapxreseller_resumeService(array $params)
+{
+    try {
+        $target = Support::resumeTarget($params);
+        if ($target === null) {
+            return Support::getProperty($params, Support::FIELD_ORDER_ID) !== ''
+                ? 'A ZapX order of this service is still open, there is nothing to resume.'
+                : 'No earlier ZapX service found for this service (its data may already be deleted). Run Create to order a new one.';
+        }
+        $reactivator = Support::reactivator($params);
+        $status = $reactivator->status($target['type'], $target['id']);
+        if ($status['state'] === Reactivator::STATE_UNAVAILABLE) {
+            return 'The ZapX service cannot be resumed: ' . $status['message'];
+        }
+        if ($status['state'] === Reactivator::STATE_ACTIVE && $target['linked']) {
+            // Paid in the meantime (open invoice): the suspension flag of the module may still be set. Lifting it is free.
+            $assignment = Support::client($params)->getAssignment($target['type'], $target['id']);
+            if (empty($assignment['suspended']) || ($params['status'] ?? '') === 'Suspended') {
+                return 'The ZapX subscription is running, there is nothing to resume. If the server is off, use "Start" or unsuspend the service.';
+            }
+        }
+
+        $fingerprint = Support::resumeFingerprint($target, $status);
+        $confirmation = $status['state'] === Reactivator::STATE_ACTIVE ? 'confirmed' : Support::resumeConfirmation($params, $fingerprint);
+        if ($confirmation !== 'confirmed') {
+            if ($confirmation === 'none') {
+                Support::setProperties($params, [Support::FIELD_RESUME_CONFIRMATION => $fingerprint . '|' . time()]);
+            }
+
+            return 'Not done yet, please confirm: ' . $status['message'] . ' Click "Resume ZapX Service" again within '
+                . (int) (Support::RESUME_CONFIRMATION_TTL / 60) . ' minutes to go ahead.';
+        }
+        // One confirmation is good for one attempt.
+        Support::setProperties($params, [Support::FIELD_RESUME_CONFIRMATION => '']);
+
+        $result = $reactivator->reactivate($target['type'], $target['id'], Support::externalServiceId($params), $status['priceCents'], [
+            'customerId' => Support::getProperty($params, Support::FIELD_CUSTOMER_ID),
+            // A service that is suspended in WHMCS stays suspended until WHMCS unsuspends it.
+            'unsuspend' => !$target['linked'] || ($params['status'] ?? '') !== 'Suspended',
+        ]);
+        logModuleCall(Support::MODULE, __FUNCTION__, $target['type'] . ':' . $target['id'], $result['message'], '', Support::secretsToMask($params));
+        if ($result['result'] === Reactivator::RESULT_PAYMENT_REQUIRED) {
+            return $result['message'] . ($result['paymentUrl'] !== null ? ' Payment page (for you, not for your client): ' . $result['paymentUrl'] : '');
+        }
+        Support::setProperties($params, [Support::FIELD_SERVICE => $target['type'] . ':' . $target['id']]);
+
+        return 'success';
+    } catch (ApiException $e) {
+        return $e->describe();
+    } catch (\Throwable $e) {
+        logModuleCall(Support::MODULE, __FUNCTION__, $params['serviceid'], $e->getMessage(), '', Support::secretsToMask($params));
+
+        return $e->getMessage();
+    }
+}
+
 // ----------------------------------------------------------------------------
 // Client area and admin area
 // ----------------------------------------------------------------------------
@@ -590,6 +736,10 @@ function zapxreseller_AdminServicesTabFields(array $params)
             if ($orderId !== '' && Support::ensureLinkedService($params, true) === null && ($reason = Support::lastPaymentMessage()) !== null) {
                 $fields['ZapX Service'] = '<strong>payment open</strong>: ' . Support::escape($reason);
             }
+            // Only a service that was provisioned once can have a terminated predecessor.
+            if ($orderId === '' && Support::getProperty($params, Support::FIELD_CUSTOMER_ID) !== '' && ($target = Support::resumeTarget($params)) !== null) {
+                $fields['ZapX Resume'] = zapxreseller_resumeField($params, $target['type'], $target['id'], 'Terminated service ' . $target['type'] . ' ' . $target['id'] . '. ');
+            }
 
             return $fields;
         }
@@ -609,10 +759,27 @@ function zapxreseller_AdminServicesTabFields(array $params)
             $cancel = $billing['cancellation']['effectiveAt'] ?? null;
             $fields['ZapX Term'] = ($periodEnd ? 'current term ends ' . Support::escape((string) $periodEnd) : 'n/a')
                 . ($cancel ? ', <strong>cancelled, ends ' . Support::escape((string) $cancel) . '</strong>' : '');
+            if ($cancel || !in_array($billing['subscription']['status'] ?? '', ['active', 'trialing', 'past_due'], true)) {
+                $fields['ZapX Resume'] = zapxreseller_resumeField($params, $type, $id);
+            }
+        }
+        if (in_array($params['status'] ?? '', ['Terminated', 'Cancelled'], true)) {
+            $fields['WHMCS Status'] = 'A ZapX service is linked, but this service is ' . Support::escape((string) $params['status'])
+                . ' in WHMCS: set it to Active and check the next due date.';
         }
     } catch (\Throwable $e) {
         $fields['ZapX Error'] = Support::escape($e instanceof ApiException ? $e->describe() : $e->getMessage());
     }
 
     return $fields;
+}
+
+/** Admin tab line: what "Resume ZapX Service" would do and cost right now. The payment link is for the reseller only. */
+function zapxreseller_resumeField(array $params, string $type, string $id, string $prefix = '')
+{
+    $status = Support::reactivator($params)->status($type, $id);
+
+    return Support::escape($prefix . $status['message'])
+        . ($status['paymentUrl'] !== null ? ' <a href="' . Support::escape($status['paymentUrl']) . '" target="_blank" rel="noopener noreferrer">Pay the open invoice</a>' : '')
+        . (in_array($status['state'], [Reactivator::STATE_RESUMABLE, Reactivator::STATE_CANCELLATION_PENDING], true) ? ' <strong>Button: Resume ZapX Service.</strong>' : '');
 }
